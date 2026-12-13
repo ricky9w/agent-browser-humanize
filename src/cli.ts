@@ -31,7 +31,7 @@ export interface ServeConfig {
   port: number;
   upstream: string;
   cps: number;
-  allowMismatch: boolean;
+  strict: boolean;
 }
 
 /** The proxy's settings from `serve`'s options, then the environment, then the defaults. */
@@ -45,11 +45,11 @@ export function serveConfig(args: string[], env: Env = process.env): ServeConfig
   const port = values.port ?? (env.AGENT_BROWSER_HUMANIZE_PORT || String(DEFAULT_PORT));
   const upstream = values.upstream ?? (env.AGENT_BROWSER_HUMANIZE_UPSTREAM || DEFAULT_UPSTREAM);
   const cps = Number(env.AGENT_BROWSER_HUMANIZE_CPS || TYPING_CPS);
-  const allowMismatch = env.AGENT_BROWSER_HUMANIZE_ALLOW_MISMATCH === "1" || env.AGENT_BROWSER_HUMANIZE_ALLOW_MISMATCH === "true";
+  const strict = env.AGENT_BROWSER_HUMANIZE_STRICT === "1" || env.AGENT_BROWSER_HUMANIZE_STRICT === "true";
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) throw new UsageError(`invalid port: ${port}`);
   if (!/^[\w.-]+:\d{1,5}$/.test(upstream)) throw new UsageError(`invalid upstream, expected host:port: ${upstream}`);
   if (!(cps > 0 && Number.isFinite(cps))) throw new UsageError("AGENT_BROWSER_HUMANIZE_CPS must be a positive number");
-  return { port: Number(port), upstream, cps, allowMismatch };
+  return { port: Number(port), upstream, cps, strict };
 }
 
 /** agent-browser's user config file, `{}` when there is none. `AGENT_BROWSER_CONFIG` replaces it, as in agent-browser. */
@@ -105,14 +105,14 @@ export function proxyPort(env: Env, config: Record<string, unknown>): number {
   return localPort(env.AGENT_BROWSER_CDP || config.cdp) ?? DEFAULT_PORT;
 }
 
-function serve({ port, upstream, cps, allowMismatch }: ServeConfig) {
+function serve({ port, upstream, cps, strict }: ServeConfig) {
   const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
   const clock = { now: () => performance.now(), sleep: (ms: number) => Bun.sleep(ms), random: Math.random };
   const humanizer = new Humanizer(clock, { cps, macOS: macOSBrowser(upstream) });
   const agentBrowser = new AgentBrowserMonitor(log);
   let server: ReturnType<typeof startProxy>["server"];
   try {
-    ({ server } = startProxy({ port, upstream, humanizer, agentBrowser, allowMismatch, log }));
+    ({ server } = startProxy({ port, upstream, humanizer, agentBrowser, strict, log }));
   } catch (error) {
     throw new Failure(`cannot listen on 127.0.0.1:${port} (${(error as { code?: string }).code ?? (error as Error).message})`);
   }

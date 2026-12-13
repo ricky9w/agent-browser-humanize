@@ -20,6 +20,11 @@ export class Holds {
 
   constructor(private now: () => number = () => performance.now()) {}
 
+  /** Current timestamp on this Holds instance's clock. */
+  clock(): number {
+    return this.now();
+  }
+
   /** Registers a listener called whenever an active hold ends (explicitly released or expired). */
   onEnded(listener: (targetId: string) => void): () => void {
     this.listeners.push(listener);

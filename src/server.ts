@@ -6,7 +6,7 @@ import { FocusKeeper } from "./focus.ts";
 import { Holds, TARGET_ID } from "./hold.ts";
 import type { Humanizer } from "./humanize.ts";
 import type { Point } from "./motion.ts";
-import { recognize, type RecognizerName } from "./recognize.ts";
+import type { RecognizerName } from "./recognize.ts";
 import { snapshot } from "./stats.ts";
 import { readBindings, sessionDir } from "./sessions.ts";
 import { LEASE_MS, TabLeases } from "./tabs.ts";
@@ -26,8 +26,8 @@ export interface ProxyOptions {
   tabs?: TabLeases;
   /** The tabs a person has taken over. */
   holds?: Holds;
-  /** When true, missing agent-browser recognizers only log a warning instead of failing fast on affected commands. */
-  allowMismatch?: boolean;
+  /** When true, missing form recognizers in the inspected agent-browser binary fail fast on Input.insertText instead of warning only. */
+  strict?: boolean;
   log?: (line: string) => void;
 }
 
@@ -76,17 +76,22 @@ function chromeTabs(upstream: string, holds: Holds, log: (line: string) => void)
   });
 }
 
-/** Recognizers whose sources are dispatched via Runtime.callFunctionOn / Input.insertText. */
-const CALL_FN_RECS = new Set<RecognizerName>(["focus", "focusForm", "clear", "scrollElement", "scrollIntoView"]);
-const INSERT_TEXT_RECS = new Set<RecognizerName>(["focusForm", "clear"]);
+/** Form recognizers whose absence makes `fill`/`type` fall back to page scripts before Input.insertText. */
+const FORM_RECS = new Set<RecognizerName>(["focusForm", "clear"]);
 /** Maximum time (ms) PUT /__humanize/hold waits for the focus keeper before answering. */
 const HOLD_FOCUS_WAIT_MS = 300;
 const POINTER_COORD_MAX = 16_384;
+const COORD = /^\d+(?:\.\d+)?$/;
+/** How long (ms) a handed-back pointer position remains valid for a reconnecting session if unused. */
+const HANDED_BACK_TTL_MS = 60_000;
 
 function parsePointer(url: URL): { point?: Point; error?: string } {
   const rx = url.searchParams.get("x"), ry = url.searchParams.get("y");
   if (rx === null && ry === null) return {};
   if (rx === null || ry === null) return { error: "expected both x and y query parameters" };
+  if (!COORD.test(rx) || !COORD.test(ry)) {
+    return { error: `x and y must be numbers from 0 to ${POINTER_COORD_MAX}` };
+  }
   const x = Number(rx), y = Number(ry);
   if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > POINTER_COORD_MAX || y < 0 || y > POINTER_COORD_MAX) {
     return { error: `x and y must be numbers from 0 to ${POINTER_COORD_MAX}` };
@@ -99,7 +104,7 @@ export function startProxy({
   upstream,
   humanizer,
   agentBrowser,
-  allowMismatch = false,
+  strict = false,
   log = () => {},
   keeper = new FocusKeeper(upstream, { log }),
   holds = new Holds(),
@@ -108,27 +113,28 @@ export function startProxy({
   const connections = new Set<Connection>();
   /** Tabs currently retained with the focus keeper solely because of an active hold. */
   const heldFocus = new Set<string>();
-  /** Last pointer position reported when a person handed back a tab. */
-  const handedBackPointers = new Map<string, Point>();
+  /** Last pointer position reported when a person handed back an actively held tab (single-use, TTL-bounded). */
+  const handedBackPointers = new Map<string, { point: Point; at: number }>();
+  const prunePointers = () => {
+    const now = holds.clock();
+    for (const [id, entry] of handedBackPointers) {
+      if (now - entry.at >= HANDED_BACK_TTL_MS) handedBackPointers.delete(id);
+    }
+  };
   holds.onEnded((targetId) => {
     if (heldFocus.delete(targetId)) keeper.release(targetId);
   });
-  const holdSweep = setInterval(() => holds.prune(), 5_000);
+  const holdSweep = setInterval(() => {
+    holds.prune();
+    prunePointers();
+  }, 5_000);
   holdSweep.unref?.();
   const mismatch =
-    !allowMismatch && agentBrowser
-      ? (method: string, params: Record<string, any> | undefined): string | undefined => {
+    strict && agentBrowser
+      ? (method: string): string | undefined => {
+          if (method !== "Input.insertText") return undefined;
           const missing = agentBrowser.missing();
-          if (!missing.length) return undefined;
-          if (method === "Runtime.callFunctionOn" && recognize(method, params) === undefined && missing.some((n) => CALL_FN_RECS.has(n))) {
-            return agentBrowser.mismatchReason();
-          }
-          if (method === "Runtime.evaluate" && recognize(method, params) === undefined && missing.includes("scrollWindow")) {
-            return agentBrowser.mismatchReason();
-          }
-          if (method === "Input.insertText" && missing.some((n) => INSERT_TEXT_RECS.has(n))) {
-            return agentBrowser.mismatchReason();
-          }
+          if (missing.some((n) => FORM_RECS.has(n))) return agentBrowser.mismatchReason();
           return undefined;
         }
       : undefined;
@@ -194,12 +200,15 @@ export function startProxy({
     if (req.method === "DELETE") {
       const { point, error } = parsePointer(url);
       if (error) return json({ error }, 400);
-      if (point) {
-        handedBackPointers.set(targetId, point);
-        for (const c of connections) c.handedBack(targetId, point);
+      const released = holds.release(targetId);
+      if (released) {
+        if (point) {
+          handedBackPointers.set(targetId, { point, at: holds.clock() });
+          for (const c of connections) c.handedBack(targetId, point);
+        }
+        log(`hold released (${holds.size} held)`);
       }
-      if (holds.release(targetId)) log(`hold released (${holds.size} held)`);
-      return json({ ok: true, targetId, ...(point ? { pointer: point } : {}) });
+      return json({ ok: true, targetId, ...(released && point ? { pointer: point } : {}) });
     }
     const ttl = url.searchParams.get("ttl") ?? String(HOLD_TTL.default);
     if (!/^\d+$/.test(ttl) || Number(ttl) < HOLD_TTL.min || Number(ttl) > HOLD_TTL.max) {
@@ -276,10 +285,18 @@ export function startProxy({
         const { owner } = ws.data;
         const events = { created: (id: string) => tabs.add(id, owner), opened: (id: string, opener: string) => tabs.adopt(id, opener), used: (id: string) => tabs.used(id) };
         const initialPointer = (id: string) => {
-          const p = handedBackPointers.get(id);
-          return p ? { ...p } : undefined;
+          const entry = handedBackPointers.get(id);
+          if (!entry) return undefined;
+          if (holds.clock() - entry.at >= HANDED_BACK_TTL_MS) {
+            handedBackPointers.delete(id);
+            return undefined;
+          }
+          return { ...entry.point };
         };
-        conn = ws.data.conn = new Connection(ws.data.path, client, up, humanizer, keeper, events, (id) => holds.has(id), initialPointer, mismatch);
+        const onPointerUsed = (id: string) => {
+          handedBackPointers.delete(id);
+        };
+        conn = ws.data.conn = new Connection(ws.data.path, client, up, humanizer, keeper, events, (id) => holds.has(id), initialPointer, mismatch, onPointerUsed);
         connections.add(conn);
         log(`client connected (${connections.size} open)`);
         void agentBrowser?.refresh();
@@ -297,5 +314,10 @@ export function startProxy({
       },
     },
   });
+  const origStop = server.stop.bind(server);
+  server.stop = ((closeActiveConnections?: boolean) => {
+    clearInterval(holdSweep);
+    return origStop(closeActiveConnections);
+  }) as typeof server.stop;
   return { server, connections, runtimeTabs, holds, tabs };
 }

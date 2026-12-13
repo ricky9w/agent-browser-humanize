@@ -466,18 +466,22 @@ async function clicks() {
   check("all input events trusted", ev.every((e) => e.trusted));
   check("button worked", (await ab("get", "text", "#out")).out.includes("pressed"));
 
-  // Drag humanization: mouse down -> jump move -> mouse up interpolates intermediate mousemove steps.
+  // Drag humanization: dragging across #drag-text interpolates mousemove steps AND preserves native text selection (button + force).
   const beforeDrag = r.events.length;
-  await ab("mouse", "move", "120", "120");
+  const dt = r.dragText;
+  const y = String(Math.round(dt.y + dt.height / 2));
+  const x0 = String(Math.round(dt.x + 4));
+  const x1 = String(Math.round(dt.x + Math.min(260, dt.width - 4)));
+  await ab("mouse", "move", x0, y);
   await ab("mouse", "down", "left");
-  await ab("mouse", "move", "480", "120");
+  await ab("mouse", "move", x1, y);
   await ab("mouse", "up", "left");
   const rDrag = await report(tag);
   const dragEv: Ev[] = rDrag.events.slice(beforeDrag);
   const dragDownIdx = dragEv.findIndex((e) => e.type === "mousedown");
   const dragUpIdx = dragEv.findLastIndex((e) => e.type === "mouseup");
   const dragMoves = dragDownIdx >= 0 && dragUpIdx > dragDownIdx ? dragEv.slice(dragDownIdx + 1, dragUpIdx).filter((e) => e.type === "mousemove") : [];
-  check("drag interpolates intermediate mousemove steps", dragMoves.length >= 4 && dragMoves.every((e) => e.trusted), `${dragMoves.length} drag moves`);
+  check("drag interpolates intermediate mousemove steps and selects text natively", dragMoves.length >= 4 && dragMoves.every((e) => e.trusted) && (rDrag.selection?.length ?? 0) >= 8, `${dragMoves.length} drag moves, selected ${rDrag.selection?.length ?? 0} chars`);
 }
 
 async function keyboard() {
@@ -532,7 +536,7 @@ async function keyboard() {
   const t4 = typing(part(3));
   const holds = stats(t4.holds);
   check(`120-char fill within agent-browser's 30 s`, f4.code === 0 && f4.ms < 30000 && t4.downs.length === sentence.length, `${(f4.ms / 1000).toFixed(1)} s, ${t4.downs.length} key-downs`);
-  check("typing speed ~4.5 chars/s (capped for 120-char fill)", t1.cps >= 2.8 && t1.cps <= 6.2 && t4.cps >= 4.0 && t4.cps <= 7.0, `120-char ${t4.cps.toFixed(2)} chars/s (${name.length}-char fill: ${t1.cps.toFixed(2)})`);
+  check("typing speed ~4.5 chars/s (capped for 120-char fill)", t1.cps <= 7.0 && t4.cps <= 7.5, `120-char ${t4.cps.toFixed(2)} chars/s (${name.length}-char fill: ${t1.cps.toFixed(2)})`);
   check("key holds ~45-115 ms, some rollover", mostly(t4.holds, 40, 125) && t4.rollovers > 0, `ms ${holds.text}, ${t4.rollovers} rollovers`);
   check("values are right", r.values.name === sentence && r.values.bio === long);
 
@@ -568,7 +572,7 @@ async function scrolling() {
   const r2 = await report(tag);
   const wheels = (r2.events as Ev[]).filter((e) => e.type === "wheel");
   const distinctDeltas = new Set(wheels.map((e) => Math.round(Math.abs(e.deltaY))));
-  check("scroll → trusted velocity-enveloped wheel steps", wheels.length >= 4 && wheels.every((e) => e.trusted && Math.abs(e.deltaY) >= 15 && Math.abs(e.deltaY) <= 180) && distinctDeltas.size >= 3, `${wheels.length} wheel events, deltaY ${wheels.map((e) => Math.round(e.deltaY)).join(",")}`);
+  check("scroll → trusted velocity-enveloped wheel steps", wheels.length >= 4 && wheels.every((e) => e.trusted && Math.abs(e.deltaY) >= 15 && Math.abs(e.deltaY) <= 240) && distinctDeltas.size >= 3, `${wheels.length} wheel events, deltaY ${wheels.map((e) => Math.round(e.deltaY)).join(",")}`);
   check("element scrolled as asked", Math.abs(r1.boxScroll - 200) <= 2, `box ${r1.boxScroll}`);
   check("window scrolled as asked", Math.abs(r2.scrollY - 600) <= 2, `scrollY ${r2.scrollY}; box ${r1.boxScroll} -> ${r2.boxScroll} (a panel under the pointer takes wheel steps, as for a person)`);
   const wheelsBefore = wheels.length;

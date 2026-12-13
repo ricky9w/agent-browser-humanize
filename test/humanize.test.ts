@@ -105,7 +105,7 @@ describe("pointer", () => {
     expect(sent.length).toBe(before);
   });
 
-  test("drag: jump mouseMoved while button held interpolates a path with buttons=1; dense drag moves pass through", async () => {
+  test("drag: jump mouseMoved while button held interpolates a path with button, buttons and force=0.5; dense and unknown-start drags pass through", async () => {
     const { run, sent, clock } = setup();
     await run("Input.dispatchMouseEvent", { type: "mouseMoved", x: 100, y: 100 });
     await run("Input.dispatchMouseEvent", { type: "mousePressed", x: 100, y: 100, button: "left", buttons: 1, clickCount: 1 });
@@ -114,13 +114,31 @@ describe("pointer", () => {
     await run("Input.dispatchMouseEvent", { type: "mouseMoved", x: 450, y: 100, buttons: 1 });
     const dragMoves = ofType(sent.slice(afterPress), "Input.dispatchMouseEvent", "mouseMoved");
     expect(dragMoves.length).toBeGreaterThan(5);
-    expect(dragMoves.every((m) => m.params.buttons === 1 && Number.isInteger(m.params.x) && Number.isInteger(m.params.y))).toBe(true);
-    // Dense follow-up drag move passes through as a single step.
+    expect(dragMoves.every((m) => m.params.button === "left" && m.params.buttons === 1 && m.params.force === 0.5 && Number.isInteger(m.params.x) && Number.isInteger(m.params.y))).toBe(true);
+    // Dense follow-up drag move passes through as a single step with button and force preserved.
     const beforeDense = sent.length;
     clock.time += 16;
     await run("Input.dispatchMouseEvent", { type: "mouseMoved", x: 454, y: 100, buttons: 1 });
-    expect(ofType(sent.slice(beforeDense), "Input.dispatchMouseEvent", "mouseMoved")).toHaveLength(1);
+    const dense = ofType(sent.slice(beforeDense), "Input.dispatchMouseEvent", "mouseMoved");
+    expect(dense).toHaveLength(1);
+    expect(dense[0]!.params).toMatchObject({ button: "left", buttons: 1, force: 0.5 });
     await run("Input.dispatchMouseEvent", { type: "mouseReleased", x: 454, y: 100, button: "left", buttons: 0, clickCount: 1 });
+
+    // Right-button drag preserves button: "right" and buttons: 2.
+    const right = setup();
+    await right.run("Input.dispatchMouseEvent", { type: "mouseMoved", x: 100, y: 100 });
+    await right.run("Input.dispatchMouseEvent", { type: "mousePressed", x: 100, y: 100, button: "right", clickCount: 1 });
+    const afterRight = right.sent.length;
+    right.clock.time += 100;
+    await right.run("Input.dispatchMouseEvent", { type: "mouseMoved", x: 350, y: 100, buttons: 2 });
+    const rightMoves = ofType(right.sent.slice(afterRight), "Input.dispatchMouseEvent", "mouseMoved");
+    expect(rightMoves.length).toBeGreaterThan(3);
+    expect(rightMoves.every((m) => m.params.button === "right" && m.params.buttons === 2 && m.params.force === 0.5)).toBe(true);
+
+    // Drag with unknown pointer position passes through directly instead of starting from a viewport edge.
+    const unknown = setup();
+    await unknown.run("Input.dispatchMouseEvent", { type: "mouseMoved", x: 300, y: 200, buttons: 1 });
+    expect(ofType(unknown.sent, "Input.dispatchMouseEvent", "mouseMoved")).toHaveLength(1);
   });
 
   test("wheel deltas over 120 px are split", async () => {
@@ -153,11 +171,16 @@ describe("keyboard", () => {
     expect(sent).toEqual([expect.objectContaining({ method: "Input.insertText", params: { text } })]);
   });
 
-  test("burst guard: single characters after the 120th are inserted without delay", async () => {
+  test("burst guard: single characters after the 120th or after 22 s cumulative burst time are inserted without delay", async () => {
     const { run, sent, clock } = setup();
-    for (let i = 0; i < 130; i++) await run("Input.insertText", { text: "a" });
-    expect(ofType(sent, "Input.dispatchKeyEvent", "keyDown")).toHaveLength(120);
-    expect(ofType(sent, "Input.insertText")).toHaveLength(10);
+    // 120-char mixed-case password burst via single-character `type` calls stays bounded around 22 s.
+    await run("Runtime.callFunctionOn", { functionDeclaration: FOCUS_FORM_SOURCE, objectId: "obj-13", returnByValue: true });
+    const burstStart = clock.time;
+    for (let i = 0; i < 120; i++) await run("Input.insertText", { text: i % 3 === 0 ? "A" : "9" });
+    const elapsed = clock.time - burstStart;
+    expect(elapsed).toBeLessThan(24_000);
+    expect(ofType(sent, "Input.dispatchKeyEvent", "keyDown").length).toBeGreaterThan(40);
+    expect(ofType(sent, "Input.insertText").length).toBeGreaterThan(0);
     const tail = clock.time;
     await run("Input.insertText", { text: "b" });
     expect(clock.time).toBe(tail);
@@ -218,6 +241,11 @@ describe("keyboard", () => {
     await pw.run("Input.insertText", { text: sample });
     const pwMs = pw.clock.time - p0;
     expect(pwMs).toBeGreaterThan(regularMs * 1.15);
+
+    // Tabbing away resets fieldType so the next field is not stuck at password speed.
+    await pw.run("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab" });
+    await pw.run("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab" });
+    expect(pw.state.fieldType).toBeUndefined();
   });
 });
 

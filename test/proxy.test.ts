@@ -636,7 +636,7 @@ describe("focus keeper", () => {
     expect(await stat("focus.keeper.ended")).toBe(ended + 1);
   });
 
-  test("client Emulation.setFocusEmulationEnabled is answered locally, never reaches Chrome, and retains the keeper", async () => {
+  test("client Emulation.setFocusEmulationEnabled is answered locally, never reaches Chrome, retains on true and releases on false", async () => {
     const c = await connect();
     await announce(c, "S1", "T1");
     c.send({ id: 1, method: "Emulation.setFocusEmulationEnabled", params: { enabled: true }, sessionId: "S1" });
@@ -648,10 +648,11 @@ describe("focus keeper", () => {
     c.send({ id: 2, method: "Emulation.setFocusEmulationEnabled", params: { enabled: false }, sessionId: "S1" });
     await until(() => c.messages.length === 3);
     expect(c.messages[2]).toEqual({ id: 2, result: {}, sessionId: "S1" });
+    await c.settled();
     expect(received.some((m) => m.method === "Emulation.setFocusEmulationEnabled")).toBe(false);
-    await c.close();
-    await until(() => keeperReceived.length === 3);
     expect(keeperDid()[2]).toBe("detach T1");
+    expect(keeper.status()).toEqual({ inUse: 0, emulated: 0 });
+    await c.close();
   });
 });
 
@@ -854,9 +855,15 @@ describe("holds", () => {
     expect(keeper.status()).toEqual({ inUse: 0, emulated: 0 });
   });
 
-  test("DELETE /__humanize/hold/<id>?x=&y= validates coordinates and seeds the next pointer path start", async () => {
+  test("DELETE /__humanize/hold/<id>?x=&y= validates coordinates, ignores when unheld, seeds once and expires on TTL", async () => {
     expect((await fetch(`${holdUrl(TAB)}?x=100`, { method: "DELETE" })).status).toBe(400);
+    expect((await fetch(`${holdUrl(TAB)}?x=&y=`, { method: "DELETE" })).status).toBe(400);
     expect((await fetch(`${holdUrl(TAB)}?x=-1&y=50`, { method: "DELETE" })).status).toBe(400);
+    // DELETE without an active hold does not record a handed-back pointer.
+    const noHold = await fetch(`${holdUrl(TAB)}?x=420&y=310`, { method: "DELETE" });
+    expect(noHold.status).toBe(200);
+    expect(await noHold.json()).toEqual({ ok: true, targetId: TAB });
+
     expect((await hold(TAB)).status).toBe(200);
     const res = await fetch(`${holdUrl(TAB)}?x=420&y=310`, { method: "DELETE" });
     expect(res.status).toBe(200);
@@ -870,43 +877,73 @@ describe("holds", () => {
     // First step starts close to the handed-back (420, 310), not near a viewport edge.
     expect(Math.hypot(moves[0].params.x - 420, moves[0].params.y - 310)).toBeLessThan(80);
     await c.close();
+
+    // Handed-back pointer expires after 60 s TTL if unused.
+    expect((await hold(TAB)).status).toBe(200);
+    expect((await fetch(`${holdUrl(TAB)}?x=500&y=400`, { method: "DELETE" })).status).toBe(200);
+    now += 61_000;
+    received.length = 0;
+    answered.clear();
+    const c2 = await client();
+    c2.send({ id: 1, method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 500, y: 400 }, sessionId: "S1" });
+    await answerUntil(c2, () => c2.messages.length === 3);
+    const moves2 = received.filter((m) => m.method === "Input.dispatchMouseEvent" && m.params?.type === "mouseMoved");
+    // Expired pointer: starts from a viewport edge, not (500, 400).
+    expect(moves2.length).toBeGreaterThan(2);
+    await c2.close();
   });
 });
 
-describe("version mismatch fail-fast", () => {
-  test("refuses unrecognized Runtime.callFunctionOn and Input.insertText when recognizers are missing, unless allowMismatch is set", async () => {
+describe("version mismatch strict mode", () => {
+  test("default mode warns and passes through; strict: true refuses Input.insertText when form recognizers are missing without blocking Runtime.callFunctionOn", async () => {
     const dir = mkdtempSync(join(tmpdir(), "abh-mismatch-"));
     const fakeBin = join(dir, "agent-browser");
     writeFileSync(fakeBin, `#!/bin/sh\necho "agent-browser 0.99.0"\n# ${FOCUS_SOURCE}\n`, { mode: 0o755 });
     const monitor = new AgentBrowserMonitor(() => {}, { AGENT_BROWSER_HUMANIZE_AGENT_BROWSER: fakeBin });
     await monitor.status();
-    const strict = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser: monitor, keeper: new FocusKeeper(upstream) });
-    const lenient = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser: monitor, allowMismatch: true, keeper: new FocusKeeper(upstream) });
+    const strict = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser: monitor, strict: true, keeper: new FocusKeeper(upstream) });
+    const lenient = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser: monitor, keeper: new FocusKeeper(upstream) });
     try {
       const connectTo = async (p: number) => {
         const msgs: any[] = [];
         const before = sockets.length;
         const ws = new WebSocket(`ws://127.0.0.1:${p}/devtools/browser/abc`);
-        ws.onmessage = (e) => msgs.push(JSON.parse(String(e.data)));
+        const synced = new Set<number>();
+        ws.onmessage = (e) => {
+          const m = JSON.parse(String(e.data));
+          if (synced.delete(m.id)) return;
+          msgs.push(m);
+        };
         await new Promise((r) => (ws.onopen = r));
         await until(() => sockets.length > before);
-        return { ws, msgs, send: (m: object) => ws.send(JSON.stringify(m)), close: () => ws.close() };
+        const send = (m: object) => ws.send(JSON.stringify(m));
+        const sync = async () => {
+          const id = nextSync++;
+          synced.add(id);
+          send({ id, method: SYNC });
+          await until(() => !synced.has(id), "sync marker");
+        };
+        return { ws, msgs, send, sync, close: () => ws.close() };
       };
       const s = await connectTo(strict.server.port!);
-      s.send({ id: 1, method: "Runtime.callFunctionOn", params: { functionDeclaration: "function() { /* new 0.99 focus */ }", objectId: "o1" }, sessionId: "S1" });
-      s.send({ id: 2, method: "Input.insertText", params: { text: "hello" }, sessionId: "S1" });
-      await until(() => s.msgs.length === 2);
+      s.send({ id: 1, method: "Input.insertText", params: { text: "hello" }, sessionId: "S1" });
+      await until(() => s.msgs.length === 1);
+      await s.sync();
       expect(s.msgs[0].error?.code).toBe(-32000);
       expect(s.msgs[0].error?.message).toContain("incompatible agent-browser 0.99.0");
       expect(s.msgs[0].error?.message).toContain("focusForm");
-      expect(s.msgs[1].error?.code).toBe(-32000);
       expect(received).toHaveLength(0);
-      s.close();
-
-      const l = await connectTo(lenient.server.port!);
-      l.send({ id: 1, method: "Runtime.callFunctionOn", params: { functionDeclaration: "function() { /* new 0.99 focus */ }", objectId: "o1" }, sessionId: "S1" });
+      // Generic Runtime.callFunctionOn is NOT blocked even in strict mode.
+      s.send({ id: 2, method: "Runtime.callFunctionOn", params: { functionDeclaration: "function() { return this.innerText; }", objectId: "o1" }, sessionId: "S1" });
       await until(() => received.length === 1);
       expect(received[0].method).toBe("Runtime.callFunctionOn");
+      s.close();
+
+      received.length = 0;
+      const l = await connectTo(lenient.server.port!);
+      l.send({ id: 1, method: "Input.insertText", params: { text: "" }, sessionId: "S1" });
+      await until(() => received.length === 1);
+      expect(received[0].method).toBe("Input.insertText");
       l.close();
     } finally {
       strict.server.stop(true);

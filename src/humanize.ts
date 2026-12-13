@@ -49,9 +49,9 @@ export class InputState {
   client?: Point;
   chosen?: Point;
   movedAt = -Infinity;
-  /** The pressed button: when, how far the proxy shifted the press from the client's point, and which buttons bitmask is held. */
-  press?: { at: number; dx: number; dy: number; buttons: number };
-  /** Input type of the field most recently focused via focusByClick (e.g. "password"), cleared on unrelated clicks. */
+  /** The pressed button: when, how far the proxy shifted the press from the client's point, and which button/mask is held. */
+  press?: { at: number; dx: number; dy: number; buttons: number; button: string };
+  /** Input type of the field most recently focused via focusByClick (e.g. "password"), cleared on unrelated clicks/Tab. */
   fieldType?: string;
   /** The last button release, so a client's multi-click sequence (e.g. Press 1 -> Release 1 -> Press 2) is not duplicated. */
   lastRelease?: { at: number; clickCount: number; point: Point };
@@ -69,9 +69,12 @@ export class InputState {
   typedAt = -Infinity;
   burst = 0;
   burstAt = -Infinity;
+  burstStartAt = -Infinity;
 }
 
 const same = (a: Point | undefined, b: Point) => !!a && Math.abs(a.x - b.x) < 0.01 && Math.abs(a.y - b.y) < 0.01;
+const buttonFromMask = (mask: number): string => (mask & 1 ? "left" : mask & 4 ? "middle" : mask & 2 ? "right" : "left");
+const maskFromButton = (button: unknown): number => (button === "right" ? 2 : button === "middle" ? 4 : button === "none" ? 0 : 1);
 const boxRect = (model: { content: number[]; border: number[] }) => {
   const content = quadRect(model.content);
   return content.right > content.left && content.bottom > content.top ? content : quadRect(model.border);
@@ -130,17 +133,26 @@ export class Humanizer {
           const raw = this.mapped(s, point);
           const at = { x: Math.round(raw.x), y: Math.round(raw.y) };
           const buttons = Number(p.buttons || s.press?.buttons || 1);
+          const button = typeof p.button === "string" && p.button !== "none" ? p.button : (s.press?.button ?? buttonFromMask(buttons));
+          const force = p.force ?? 0.5;
           const from = s.pointer;
-          const distance = from ? Math.hypot(at.x - from.x, at.y - from.y) : Infinity;
-          if (distance === 0) return {};
-          if (this.clock.now() - s.movedAt < DENSE_MS || distance <= DENSE_PX) {
-            const result = await send({ ...p, ...at, buttons });
+          if (!from) {
+            const result = await send({ ...p, ...at, buttons, button, force });
             s.pointer = at;
             s.movedAt = this.clock.now();
             count("pointer.drag.passed");
             return result;
           }
-          await this.path(cdp, s, at, { modifiers: p.modifiers, buttons, overshoot: false });
+          const distance = Math.hypot(at.x - from.x, at.y - from.y);
+          if (distance === 0) return {};
+          if (this.clock.now() - s.movedAt < DENSE_MS || distance <= DENSE_PX) {
+            const result = await send({ ...p, ...at, buttons, button, force });
+            s.pointer = at;
+            s.movedAt = this.clock.now();
+            count("pointer.drag.passed");
+            return result;
+          }
+          await this.path(cdp, s, at, { modifiers: p.modifiers, buttons, button, force, overshoot: false });
           s.movedAt = this.clock.now();
           count("pointer.drag.humanized");
           return {};
@@ -183,7 +195,9 @@ export class Humanizer {
         }
         const pressedAt = this.clock.now();
         const result = await send({ ...p, ...at, force });
-        s.press = { at: pressedAt, dx: at.x - point.x, dy: at.y - point.y, buttons: Number(p.buttons ?? 1) };
+        const button = typeof p.button === "string" && p.button !== "none" ? p.button : "left";
+        const buttons = p.buttons !== undefined ? Number(p.buttons) : maskFromButton(button);
+        s.press = { at: pressedAt, dx: at.x - point.x, dy: at.y - point.y, buttons, button };
         count("pointer.press");
         return result;
       }
@@ -275,7 +289,7 @@ export class Humanizer {
     return l && { left: 0, top: 0, right: l.width, bottom: l.height };
   }
 
-  private async path(cdp: Cdp, s: InputState, to: Point, extra?: { modifiers?: number; buttons?: number; overshoot?: boolean }) {
+  private async path(cdp: Cdp, s: InputState, to: Point, extra?: { modifiers?: number; buttons?: number; button?: string; force?: number; overshoot?: boolean }) {
     const from = s.pointer ?? (await this.startPoint(cdp, to));
     const start = this.clock.now();
     for (const step of planPath(from, to, this.clock.random, { overshoot: extra?.overshoot })) {
@@ -284,7 +298,9 @@ export class Humanizer {
         type: "mouseMoved",
         x: step.x,
         y: step.y,
+        ...(extra?.button ? { button: extra.button } : {}),
         ...(extra?.buttons ? { buttons: extra.buttons } : {}),
+        ...(extra?.force !== undefined ? { force: extra.force } : {}),
         ...(extra?.modifiers ? { modifiers: extra.modifiers } : {}),
       });
       s.pointer = { x: step.x, y: step.y };
@@ -354,6 +370,7 @@ export class Humanizer {
       event.modifiers = s.heldMods | (Number(p.modifiers ?? 0) & ~bit);
     }
     if (down) {
+      if (k?.key === "Tab") s.fieldType = undefined;
       const modifiers = Number(event.modifiers ?? 0) | s.heldMods | (k?.shift ? MOD.Shift : 0);
       if (k?.unmodifiedText && !(modifiers & (MOD.Control | MOD.Meta)) && event.unmodifiedText === event.text) {
         event.unmodifiedText = k.unmodifiedText;
@@ -420,9 +437,20 @@ export class Humanizer {
     const text = String(p.text ?? "");
     const length = [...text].length;
     const now = this.clock.now();
-    s.burst = length === 1 ? (now - s.burstAt < BURST_GAP_MS ? s.burst + 1 : 1) : 0;
+    if (length === 1) {
+      if (now - s.burstAt < BURST_GAP_MS) {
+        s.burst++;
+      } else {
+        s.burst = 1;
+        s.burstStartAt = now;
+      }
+    } else {
+      s.burst = 0;
+      s.burstStartAt = -Infinity;
+    }
+    const burstOverTime = length === 1 && s.burst > 1 && now - s.burstStartAt >= MAX_TYPING_SECONDS * 1000;
     try {
-      if (!length || length > MAX_TYPED || s.burst > MAX_TYPED) {
+      if (!length || length > MAX_TYPED || s.burst > MAX_TYPED || burstOverTime) {
         count("text.inserted");
         return await cdp.send("Input.insertText", p);
       }
@@ -488,6 +516,7 @@ export class Humanizer {
 
   /** Focuses a text field the way a person does: by clicking into it, then verifying focus landed. */
   private async focusByClick(cdp: Cdp, s: InputState, objectId: string, form = false): Promise<object | undefined> {
+    s.fieldType = undefined;
     const { node } = await cdp.send("DOM.describeNode", { objectId });
     if (!isTextField(node)) return undefined;
     const attrs = nodeAttrs(node);
@@ -495,7 +524,7 @@ export class Humanizer {
     const backendNodeId = node.backendNodeId;
     let at = await this.aimAtElement(cdp, backendNodeId);
     if (!at) {
-      await this.scrollIntoView(cdp, s, objectId).catch(() => undefined);
+      await this.scrollIntoView(cdp, s, objectId, true).catch(() => undefined);
       at = await this.aimAtElement(cdp, backendNodeId);
     }
     if (!at) {
@@ -566,12 +595,12 @@ export class Humanizer {
   }
 
   /** Scrolls an element into a natural position in the viewport using wheel steps; falls back for nested scroll containers. */
-  private async scrollIntoView(cdp: Cdp, s: InputState, objectId: string): Promise<object | undefined> {
+  private async scrollIntoView(cdp: Cdp, s: InputState, objectId: string, force = false): Promise<object | undefined> {
     const { node } = await cdp.send("DOM.describeNode", { objectId });
     const [rect, vp] = [await this.elementRect(cdp, node.backendNodeId, true), await this.layout(cdp)];
     if (!rect || !vp) return undefined;
     const inView = (r: Rect) => r.left >= 0 && r.right <= vp.width && r.top >= 0 && r.bottom <= vp.height;
-    if (inView(rect)) {
+    if (!force && inView(rect)) {
       count("scroll.intoView");
       return UNDEFINED_RESULT;
     }
