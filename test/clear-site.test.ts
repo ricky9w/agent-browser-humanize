@@ -12,10 +12,12 @@ describe("normalizeSiteTarget & hostMatches", () => {
     expect(normalizeSiteTarget("localhost")).toEqual({ domain: "localhost" });
   });
 
-  test("rejects invalid inputs", () => {
-    for (const bad of ["", "   ", "*.x.com", "x.com/path", "foo bar", "ftp://x.com", "x.com?a=1", "user@x.com", "..."]) {
+  test("rejects invalid inputs, single-label TLDs, and public suffixes", () => {
+    for (const bad of ["", "   ", "*.x.com", "x.com/path", "foo bar", "ftp://x.com", "x.com?a=1", "user@x.com", "...", "com", "io", "org", "co.uk", "github.io", "com.cn", "https://com/", "https://co.uk/"]) {
       expect(normalizeSiteTarget(bad)).toBeUndefined();
     }
+    expect(normalizeSiteTarget("bbc.co.uk")).toEqual({ domain: "bbc.co.uk" });
+    expect(normalizeSiteTarget("sub.github.io")).toEqual({ domain: "sub.github.io" });
   });
 
   test("matches exact domain and subdomains without false positives", () => {
@@ -31,16 +33,21 @@ describe("clearSite", () => {
   const DEFAULT_CTX = "DEFAULT_CTX";
   const EPH_CTX = "EPH_CTX";
   let state = {
+    defaultCtx: DEFAULT_CTX as string | undefined,
+    failAttachOnTemp: false,
     targets: [] as { targetId: string; type: string; url: string; browserContextId?: string }[],
     cookies: [] as { name: string; domain: string; path: string; partitionKey?: { topLevelSite: string } }[],
     closed: [] as string[],
     createdTemp: [] as string[],
     clearedOrigins: [] as { origin: string; storageTypes: string; sessionId?: string }[],
+    clearedStorageKeys: [] as { storageKey: string; storageTypes: string; sessionId?: string }[],
     deletedCookies: [] as { name: string; domain: string; path?: string; partitionKey?: { topLevelSite: string }; sessionId?: string }[],
   };
 
   const reset = () => {
     state = {
+      defaultCtx: DEFAULT_CTX,
+      failAttachOnTemp: false,
       targets: [
         { targetId: "T_BLANK", type: "page", url: "about:blank", browserContextId: DEFAULT_CTX },
         { targetId: "T_X", type: "page", url: "https://auth.x.com/login", browserContextId: DEFAULT_CTX },
@@ -56,6 +63,7 @@ describe("clearSite", () => {
       closed: [],
       createdTemp: [],
       clearedOrigins: [],
+      clearedStorageKeys: [],
       deletedCookies: [],
     };
   };
@@ -82,7 +90,7 @@ describe("clearSite", () => {
           ws.send(JSON.stringify({ id: msg.id, result, ...(msg.sessionId ? { sessionId: msg.sessionId } : {}) }));
         };
         if (msg.method === "Target.getBrowserContexts") {
-          return reply({ browserContextIds: [EPH_CTX], defaultBrowserContextId: DEFAULT_CTX });
+          return reply({ browserContextIds: [EPH_CTX], ...(state.defaultCtx ? { defaultBrowserContextId: state.defaultCtx } : {}) });
         }
         if (msg.method === "Target.getTargets") {
           return reply({ targetInfos: state.targets });
@@ -99,16 +107,36 @@ describe("clearSite", () => {
           return reply({ targetId });
         }
         if (msg.method === "Target.attachToTarget") {
+          if (state.failAttachOnTemp && String(msg.params.targetId).startsWith("T_TEMP_")) {
+            ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: "attach failed" } }));
+            return;
+          }
           return reply({ sessionId: `S_${nextSession++}` });
         }
         if (msg.method === "Target.detachFromTarget") {
           return reply({});
+        }
+        if (msg.method === "Page.getFrameTree") {
+          return reply({
+            frameTree: {
+              frame: { id: "F_MAIN", securityOrigin: "https://auth.x.com" },
+              childFrames: [{ frame: { id: "F_ARKOSE", securityOrigin: "https://client-api.arkoselabs.com" } }],
+            },
+          });
+        }
+        if (msg.method === "Storage.getStorageKeyForFrame") {
+          if (msg.params.frameId === "F_ARKOSE") return reply({ storageKey: "https://client-api.arkoselabs.com/^0https://x.com" });
+          return reply({ storageKey: "https://auth.x.com/" });
         }
         if (msg.method === "Storage.getCookies") {
           return reply({ cookies: state.cookies });
         }
         if (msg.method === "Storage.clearDataForOrigin") {
           state.clearedOrigins.push({ origin: msg.params.origin, storageTypes: msg.params.storageTypes, sessionId: msg.sessionId });
+          return reply({});
+        }
+        if (msg.method === "Storage.clearDataForStorageKey") {
+          state.clearedStorageKeys.push({ storageKey: msg.params.storageKey, storageTypes: msg.params.storageTypes, sessionId: msg.sessionId });
           return reply({});
         }
         if (msg.method === "Network.deleteCookies") {
@@ -123,67 +151,74 @@ describe("clearSite", () => {
   const upstream = `127.0.0.1:${fakeChrome.port}`;
   afterAll(() => fakeChrome.stop(true));
 
-  test("closes matching default-profile tabs, clears origins on a page session, and deletes matching cookies", async () => {
+  test("closes matching default-profile tabs only with closeTabs: true, clears origins + partitioned storage keys, and deletes matching cookies", async () => {
     reset();
-    const res = await clearSite(upstream, { domains: ["x.com"] });
-    expect(res).toEqual({
+    // Default closeTabs is false: keeps T_X open while clearing storage, partitioned keys, and cookies.
+    const kept = await clearSite(upstream, { domains: ["x.com"] });
+    expect(kept.tabsClosed).toBe(0);
+    expect(kept.cookiesDeleted).toBe(3);
+    expect(state.closed).toEqual([state.createdTemp[0]]);
+
+    reset();
+    const res = await clearSite(upstream, { domains: ["x.com"], closeTabs: true });
+    expect(res).toMatchObject({
       ok: true,
       domains: ["x.com"],
       tabsClosed: 1,
-      originsCleared: 6, // auth.x.com (from tab), https/http x.com, https/http api.x.com, https://www.x.com
-      cookiesDeleted: 3, // gt, sub, part (partitionKey topLevelSite https://x.com)
+      originsCleared: 6,
+      cookiesDeleted: 3,
     });
-    // Closed only default-profile matching tab; kept keep.test and ephemeral x.com tab.
-    expect(state.closed).toEqual(["T_X"]);
+    expect(res.storageKeysCleared).toBeGreaterThanOrEqual(2);
+    // Closed only default-profile matching tab (plus the dedicated temp helper); kept keep.test and ephemeral x.com tab.
+    expect(state.closed).toEqual(["T_X", state.createdTemp[0]]);
     expect(state.targets.map((t) => t.targetId)).toContain("T_EPH");
     expect(state.targets.map((t) => t.targetId)).toContain("T_KEEP");
-    // Every Storage.clearDataForOrigin and Network.deleteCookies ran on a page session.
+    // Exact expected cleared origins (no self-proving filter).
     expect(state.clearedOrigins.every((c) => typeof c.sessionId === "string" && c.storageTypes === "all")).toBe(true);
     expect(state.clearedOrigins.map((c) => c.origin).sort()).toEqual([
       "http://api.x.com",
-      "http://cdn.thirdparty.test",
       "http://x.com",
       "https://api.x.com",
       "https://auth.x.com",
-      "https://cdn.thirdparty.test",
       "https://www.x.com",
       "https://x.com",
-    ].filter((o) => state.clearedOrigins.some((c) => c.origin === o)).sort());
-    expect(state.clearedOrigins.map((c) => c.origin)).toContain("https://auth.x.com");
-    expect(state.clearedOrigins.map((c) => c.origin)).toContain("https://www.x.com");
-    expect(state.clearedOrigins.map((c) => c.origin)).toContain("https://api.x.com");
+    ]);
+    // Partitioned storage key from embedded Arkose iframe was collected and cleared.
+    expect(state.clearedStorageKeys.map((k) => k.storageKey)).toContain("https://client-api.arkoselabs.com/^0https://x.com");
     expect(state.deletedCookies.every((c) => typeof c.sessionId === "string")).toBe(true);
     expect(state.deletedCookies.map((c) => c.name).sort()).toEqual(["gt", "part", "sub"]);
     expect(state.cookies.map((c) => c.name)).toEqual(["keep"]);
   });
 
-  test("refuses with 409 when a matching tab is held and closeTabs is true, but succeeds with closeTabs: false", async () => {
+  test("refuses with 409 when a matching tab is held in BOTH closeTabs: true and closeTabs: false modes", async () => {
     reset();
-    await expect(clearSite(upstream, { domains: ["x.com"] }, { held: (id) => id === "T_X" })).rejects.toMatchObject({
+    await expect(clearSite(upstream, { domains: ["x.com"], closeTabs: true }, { held: (id) => id === "T_X" })).rejects.toMatchObject({
+      status: 409,
+    });
+    await expect(clearSite(upstream, { domains: ["x.com"], closeTabs: false }, { held: (id) => id === "T_X" })).rejects.toMatchObject({
       status: 409,
     });
     expect(state.closed).toEqual([]);
     expect(state.deletedCookies).toEqual([]);
-
-    const kept = await clearSite(upstream, { domains: ["x.com"], closeTabs: false }, { held: (id) => id === "T_X" });
-    expect(kept.tabsClosed).toBe(0);
-    expect(kept.cookiesDeleted).toBe(3);
-    expect(state.closed).toEqual([]);
   });
 
-  test("creates and disposes a temporary about:blank helper target when all default tabs were closed", async () => {
+  test("cleans up dedicated temporary helper target even when attachToTarget throws, and refuses when defaultBrowserContextId is missing", async () => {
     reset();
-    state.targets = [{ targetId: "T_X", type: "page", url: "https://x.com/", browserContextId: DEFAULT_CTX }];
-    const res = await clearSite(upstream, { domains: ["x.com"] });
-    expect(res.tabsClosed).toBe(1);
+    state.failAttachOnTemp = true;
+    await expect(clearSite(upstream, { domains: ["x.com"] })).rejects.toThrow();
     expect(state.createdTemp).toHaveLength(1);
-    // Temp target was closed in finally.
-    expect(state.closed).toEqual(["T_X", state.createdTemp[0]]);
+    expect(state.closed).toContain(state.createdTemp[0]);
+
+    reset();
+    state.defaultCtx = undefined;
+    await expect(clearSite(upstream, { domains: ["x.com"] })).rejects.toMatchObject({ status: 500 });
   });
 
-  test("rejects invalid domains with 400 and unreachable Chrome with 502", async () => {
+  test("rejects invalid domains, single-label TLDs, and public suffixes with 400 and unreachable Chrome with 502", async () => {
     await expect(clearSite(upstream, { domains: [] })).rejects.toBeInstanceOf(ClearSiteError);
-    await expect(clearSite(upstream, { domains: ["*.x.com"] })).rejects.toMatchObject({ status: 400 });
+    for (const bad of ["*.x.com", "com", "co.uk", "github.io"]) {
+      await expect(clearSite(upstream, { domains: [bad] })).rejects.toMatchObject({ status: 400 });
+    }
     await expect(clearSite("127.0.0.1:1", { domains: ["x.com"] }, { timeout: 500 })).rejects.toMatchObject({ status: 502 });
   });
 });

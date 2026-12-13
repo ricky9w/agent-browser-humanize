@@ -20,7 +20,7 @@ export const DEFAULT_PORT = 9333;
 export const DEFAULT_UPSTREAM = "127.0.0.1:9222";
 export const USAGE = `usage: agent-browser-humanize serve [--port <port>] [--upstream <host:port>]
        agent-browser-humanize runtime on|off [--namespace <name>] <session>
-       agent-browser-humanize clear-site [--keep-tabs] <domain-or-origin>...
+       agent-browser-humanize clear-site [--close-tabs] <domain-or-origin>...
        agent-browser-humanize --version`;
 
 /** Wrong arguments: exit 2 with the usage. */
@@ -160,9 +160,9 @@ async function runtime(args: string[], env: Env) {
 }
 
 async function clearSiteCmd(args: string[], env: Env) {
-  let values: { "keep-tabs"?: boolean }, positionals: string[];
+  let values: { "close-tabs"?: boolean }, positionals: string[];
   try {
-    ({ values, positionals } = parseArgs({ args, options: { "keep-tabs": { type: "boolean", default: false } }, allowPositionals: true }));
+    ({ values, positionals } = parseArgs({ args, options: { "close-tabs": { type: "boolean", default: false } }, allowPositionals: true }));
   } catch (error) {
     throw new UsageError((error as Error).message);
   }
@@ -172,7 +172,7 @@ async function clearSiteCmd(args: string[], env: Env) {
   const res = await fetch(`http://127.0.0.1:${port}/__humanize/clear-site`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ domains: positionals, closeTabs: !values["keep-tabs"] }),
+    body: JSON.stringify({ domains: positionals, closeTabs: Boolean(values["close-tabs"]) }),
   }).catch(() => {
     throw new Failure(`the proxy is not running on 127.0.0.1:${port}`);
   });

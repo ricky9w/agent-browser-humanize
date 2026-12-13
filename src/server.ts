@@ -82,6 +82,12 @@ function chromeTabs(upstream: string, holds: Holds, log: (line: string) => void)
         const res = await send("Target.getBrowserContexts");
         return Array.isArray(res?.browserContextIds) ? (res.browserContextIds as string[]) : [];
       }).catch(() => undefined),
+    contextTargets: (contextId) =>
+      withBrowserCdp(upstream, async (send) => {
+        const res = await send("Target.getTargets");
+        const list = Array.isArray(res?.targetInfos) ? (res.targetInfos as { targetId: string; type: string; browserContextId?: string }[]) : [];
+        return list.filter((t) => t.type === "page" && t.browserContextId === contextId).map((t) => t.targetId);
+      }).catch(() => undefined),
     createContext: () =>
       withBrowserCdp(upstream, async (send) => {
         const { browserContextId } = await send("Target.createBrowserContext", { disposeOnDetach: false });
@@ -295,6 +301,7 @@ export function startProxy({
           else if (/^(?:0|false)$/i.test(ephRaw.trim())) ephemeral = false;
           else return new Response(`invalid ${EPHEMERAL_HEADER}`, { status: 400 });
         }
+        if (ephemeral && named === null) return new Response(`${EPHEMERAL_HEADER} requires ${OWNER_HEADER}`, { status: 400 });
         const owner = named ?? `connection-${crypto.randomUUID()}`;
         return server.upgrade(req, { data: { path: url.pathname + url.search, owner, ephemeral } }) ? undefined : new Response("upgrade failed", { status: 400 });
       }

@@ -303,6 +303,49 @@ describe("TabLeases", () => {
     expect(attempts).toBeGreaterThanOrEqual(2);
     expect(leases.contextSize).toBe(1);
   });
+
+  test("does not dispose a context containing a foreign/unowned tab, and does not orphan owner tabs outside a disposed context", async () => {
+    const contextMap = new Map<string, string[]>();
+    const closed: string[] = [];
+    const disposed: string[] = [];
+    let now = 0;
+    const leases = new TabLeases({
+      tabs: async () => ["T_IN", "T_FOREIGN", "T_OUT", "T_CTX2"],
+      close: async (id) => void closed.push(id),
+      contexts: async () => [...contextMap.keys()],
+      contextTargets: async (ctx) => contextMap.get(ctx) ?? [],
+      createContext: async () => {
+        const id = `CTX${contextMap.size + 1}`;
+        contextMap.set(id, []);
+        return id;
+      },
+      disposeContext: async (id) => {
+        disposed.push(id);
+        contextMap.delete(id);
+      },
+      ttl: 1000,
+      now: () => now,
+    });
+
+    // Owner "a" has CTX1 with T_IN AND an unowned T_FOREIGN inside CTX1: must NOT dispose CTX1, only close T_IN.
+    const c1 = await leases.ensureContext("a");
+    leases.add("T_IN", "a");
+    contextMap.set(c1, ["T_IN", "T_FOREIGN"]);
+    // Owner "b" has CTX2 with T_CTX2 AND an outside-context T_OUT: must dispose CTX2 AND close T_OUT (no orphan).
+    const c2 = await leases.ensureContext("b");
+    leases.add("T_CTX2", "b");
+    leases.add("T_OUT", "b");
+    contextMap.set(c2, ["T_CTX2"]);
+
+    now = 2000;
+    await leases.check();
+    expect(disposed).toEqual([c2]);
+    expect(closed).toContain("T_IN");
+    expect(closed).toContain("T_OUT");
+    expect(closed).not.toContain("T_FOREIGN");
+    expect(leases.contextOf("a")).toBe(c1);
+    expect(leases.contextOf("b")).toBeUndefined();
+  });
 });
 
 describe("readBindings", () => {
