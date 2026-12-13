@@ -463,6 +463,8 @@ async function clicks() {
   const moveSteps = ev.filter((e) => e.type === "mousemove");
   const hasMovement = moveSteps.some((e) => e.movementX !== 0 || e.movementY !== 0);
   check("mousemove carries non-zero movementX/movementY", hasMovement && moveSteps.every((e) => Number.isFinite(e.movementX) && Number.isFinite(e.movementY)));
+  const pointerMoves = ev.filter((e) => e.type === "pointermove");
+  check("pointermove reports valid getCoalescedEvents() count", pointerMoves.length > 0 && pointerMoves.every((e) => typeof e.coalesced === "number" && e.coalesced >= 0), `${pointerMoves.length} pointermoves`);
   check("all input events trusted", ev.every((e) => e.trusted));
   check("button worked", (await ab("get", "text", "#out")).out.includes("pressed"));
 
@@ -721,7 +723,28 @@ async function clearSiteAndEphemeral() {
   const disposed = await until(async () => (await health()).contexts === 0, "ephemeral context to be disposed", 5_000).catch(() => false);
   check("ephemeral context is disposed on lease release", disposed === true);
 
-  // B8: clear-site --close-tabs wipes probe origin storage & cookie while preserving keep.test cookie.
+  // B8: clear-site refuses 409 when a matching tab is held, keeps tabs open by default (closeTabs: false), and closes with --close-tabs.
+  const heldTab = await pinnedTab();
+  await fetch(`http://127.0.0.1:${port}/__humanize/hold/${heldTab}?ttl=15`, { method: "PUT" });
+  const heldClear = await fetch(`http://127.0.0.1:${port}/__humanize/clear-site`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ domains: [origin] }),
+  });
+  check("clear-site returns 409 when a matching tab is held", heldClear.status === 409, `status=${heldClear.status}`);
+  await fetch(`http://127.0.0.1:${port}/__humanize/hold/${heldTab}`, { method: "DELETE" });
+
+  // Default closeTabs: false clears cookies/storage while keeping the tab open.
+  const softRes = await fetch(`http://127.0.0.1:${port}/__humanize/clear-site`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ domains: [origin] }),
+  });
+  const softBody = (await softRes.json()) as { ok: boolean; tabsClosed: number; cookiesDeleted: number };
+  check("clear-site default (closeTabs: false) clears cookies without closing tabs", softRes.status === 200 && softBody.ok && softBody.tabsClosed === 0 && softBody.cookiesDeleted >= 1, JSON.stringify(softBody));
+
+  // Re-seed cookie/localStorage so --close-tabs verifies tab closing + wiping end-to-end.
+  await ab("eval", `localStorage.setItem("abh_clear", "dirty2"); document.cookie = "abh_c2=1; path=/";`);
   const cleared = await run([process.execPath, join(root, "src/cli.ts"), "clear-site", "--close-tabs", origin], { AGENT_BROWSER_HUMANIZE_PORT: port });
   check("clear-site CLI succeeds and reports closed tab and deleted cookie", cleared.code === 0 && /Cleared 1 domain: [1-9]\d* tabs? closed/.test(cleared.out) && /[1-9]\d* cookies? deleted/.test(cleared.out), cleared.out);
 
@@ -738,6 +761,132 @@ async function clearSiteAndEphemeral() {
     check("clear-site preserves cookies of unrelated domains", keepStillThere);
   } finally {
     d2.close();
+  }
+}
+
+async function isolatedWorld() {
+  console.log("\n# isolated world (D6)");
+  const tag = `iso-${Date.now()}`;
+  await ab("open", probeUrl(tag));
+  const snap = (await ab("snapshot", "-i")).out;
+  const btn = `@${/button "Press me" \[ref=(e\d+)\]/.exec(snap)?.[1]}`;
+  await ab("click", btn);
+  await ab("fill", "#name", "Iso Test");
+  const out = (await ab("get", "text", "#out")).out;
+  const vis = (await ab("is", "visible", "#btn")).out;
+  const ena = (await ab("is", "enabled", "#btn")).out;
+  const r = await report(tag, 500);
+  check(
+    "snapshot, click, fill, get, and is trigger zero main-world prototype hooks and zero Runtime leaks",
+    out.includes("pressed") &&
+      vis.includes("true") &&
+      ena.includes("true") &&
+      r.values.name === "Iso Test" &&
+      r.mainWorldHits.elementFromPoint === 0 &&
+      r.mainWorldHits.getBoundingClientRect === 0 &&
+      r.mainWorldHits.querySelector === 0 &&
+      r.runtimeHits === 0,
+    `mainWorldHits=${JSON.stringify(r.mainWorldHits)}, runtimeHits=${r.runtimeHits}, out=${out}`,
+  );
+  // Sanity check: explicit user `eval` still executes in the main world and trips the traps.
+  await ab("eval", "document.querySelector('#btn').getBoundingClientRect().width");
+  const rAfter = await report(tag, 300);
+  check(
+    "explicit user eval still runs in main world",
+    rAfter.mainWorldHits.querySelector >= 1 && rAfter.mainWorldHits.getBoundingClientRect >= 1,
+    JSON.stringify(rAfter.mainWorldHits),
+  );
+  const h = await health();
+  check(
+    "proxy health reports isolated world counters",
+    (h.stats["isolated.world.created"] ?? 0) >= 1 && (h.stats["isolated.resolveNode"] ?? 0) >= 1 && (h.stats["isolated.evaluate"] ?? 0) >= 1,
+    JSON.stringify({ created: h.stats["isolated.world.created"], resolveNode: h.stats["isolated.resolveNode"], evaluate: h.stats["isolated.evaluate"] }),
+  );
+}
+
+async function oopif() {
+  console.log("\n# OOPIF hold propagation & pointer sync (D4)");
+  const iframeMoves: Array<{ x: number; y: number; trusted: boolean }> = [];
+  const childSrv = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname === "/ev") {
+        iframeMoves.push(...((await req.json()) as Array<{ x: number; y: number; trusted: boolean }>));
+        return new Response("ok");
+      }
+      return new Response(
+        `<!doctype html><html><body style="margin:0"><button id="ibtn" style="margin:24px;width:120px;height:40px">Inner</button><script>
+          const buf = [];
+          addEventListener("mousemove", (e) => buf.push({ x: e.clientX, y: e.clientY, trusted: e.isTrusted }), { passive: true });
+          setInterval(() => { if (buf.length) fetch("/ev", { method: "POST", body: JSON.stringify(buf.splice(0)) }).catch(() => {}); }, 100);
+        </script></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    },
+  });
+  let ws: WebSocket | undefined;
+  try {
+    const tag = `oopif-${Date.now()}`;
+    const childUrl = `http://localhost:${childSrv.port}/`;
+    await ab("open", `${probeUrl(tag)}&oopif=${encodeURIComponent(childUrl)}`);
+    const tab = await pinnedTab();
+    // Open a CDP browser connection THROUGH the proxy to attach to the parent tab and auto-attach to its OOPIF.
+    const { webSocketDebuggerUrl } = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()) as { webSocketDebuggerUrl: string };
+    ws = new WebSocket(webSocketDebuggerUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws!.onopen = () => resolve();
+      ws!.onerror = () => reject(new Error("proxy WS failed"));
+    });
+    let nextId = 1;
+    const pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+    const attached: Array<{ sessionId: string; targetId: string; type: string }> = [];
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (typeof msg.id === "number" && pending.has(msg.id)) {
+        const p = pending.get(msg.id)!;
+        pending.delete(msg.id);
+        msg.error ? p.reject(msg.error) : p.resolve(msg.result ?? {});
+      } else if (msg.method === "Target.attachedToTarget") {
+        attached.push({ sessionId: msg.params.sessionId, targetId: msg.params.targetInfo?.targetId, type: msg.params.targetInfo?.type });
+      }
+    };
+    const send = (method: string, params: object = {}, sessionId?: string) =>
+      new Promise<any>((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        ws!.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      });
+
+    const { sessionId: pageSid } = await send("Target.attachToTarget", { targetId: tab, flatten: true });
+    await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, pageSid);
+    const frame = await until(() => attached.find((a) => a.type === "iframe"), "OOPIF target to attach", 5_000);
+
+    // 1. Hold propagation: holding parent tab refuses input on OOPIF session.
+    await fetch(`http://127.0.0.1:${port}/__humanize/hold/${tab}?ttl=15`, { method: "PUT" });
+    let refusedMsg = "";
+    try {
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 50, y: 40 }, frame.sessionId);
+    } catch (err: any) {
+      refusedMsg = String(err?.message ?? err);
+    }
+    check("holding parent tab refuses actions on OOPIF session", refusedMsg.includes("taken over"), refusedMsg);
+
+    // 2. Pointer sync: hand back parent pointer at (200, 120), then move inside OOPIF.
+    const synced0 = (await health()).stats["oopif.pointer.synced"] ?? 0;
+    await fetch(`http://127.0.0.1:${port}/__humanize/hold/${tab}?x=200&y=120`, { method: "DELETE" });
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 80, y: 44 }, frame.sessionId);
+    await until(() => iframeMoves.length >= 2, "trusted mousemove events in OOPIF", 5_000);
+    const synced1 = (await health()).stats["oopif.pointer.synced"] ?? 0;
+    check(
+      "OOPIF mouseMoved syncs pointer from parent page and produces trusted path",
+      synced1 >= synced0 + 1 && iframeMoves.length >= 2 && iframeMoves.every((m) => m.trusted),
+      `synced ${synced0}->${synced1}, moves=${iframeMoves.length}`,
+    );
+  } finally {
+    ws?.close();
+    childSrv.stop(true);
   }
 }
 
@@ -783,6 +932,8 @@ try {
   await tabSwitch();
   await holdHandoff();
   await clearSiteAndEphemeral();
+  await isolatedWorld();
+  await oopif();
   if (opt.external) await rebrowser();
 } catch (error) {
   failures++;
