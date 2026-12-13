@@ -89,6 +89,7 @@ export class Connection {
     private held: (targetId: string) => boolean = () => false,
     private initialPointer?: (targetId: string) => Point | undefined,
     private mismatch?: (method: string, params: Record<string, any> | undefined) => string | undefined,
+    private onPointerUsed?: (targetId: string) => void,
   ) {
     const page = /^\/devtools\/page\/([^/?]+)/.exec(path)?.[1];
     this.sessions.set("", new Session(page, page ? "page" : "browser", page ? this.initialPointer?.(page) : undefined));
@@ -118,17 +119,23 @@ export class Connection {
       return this.reconcile(key, session);
     }
     if (msg.method === "Page.enable") return this.enablePage(msg, text, key, session);
-    // Focus emulation is owned solely by the focus keeper; letting client sessions set it would cause Chrome to clear
-    // the page's focus flag whenever a client disconnects.
-    if (msg.method === "Emulation.setFocusEmulationEnabled") {
+    // Focus emulation on pages is owned solely by the focus keeper; letting client page sessions set it would cause
+    // Chrome to clear the page's focus flag whenever a client disconnects. Non-page targets (iframes) pass through.
+    if (msg.method === "Emulation.setFocusEmulationEnabled" && session.maybePage) {
       count("Emulation.setFocusEmulationEnabled.answered");
-      const targetId = session.maybePage ? session.targetId : undefined;
+      const targetId = session.targetId;
       if (msg.params?.enabled === true && targetId && !this.closed) {
         session.focusEmulated = true;
         if (!this.focusTargets.has(targetId)) {
           this.focusTargets.add(targetId);
           void this.focus.retain(targetId).then(() => this.reply(msg, {}));
           return;
+        }
+      } else if (msg.params?.enabled === false && targetId) {
+        session.focusEmulated = false;
+        if (this.focusTargets.has(targetId) && !this.sessions.values().some((s) => (s.pageEnabled || s.focusEmulated) && s.targetId === targetId)) {
+          this.focusTargets.delete(targetId);
+          this.focus.release(targetId);
         }
       }
       return this.reply(msg, {});
@@ -158,6 +165,7 @@ export class Connection {
     const cdp: Cdp = {
       send: (method, params) => {
         if (session.targetId && this.held(session.targetId)) return Promise.reject(new CdpError(TAKEN_OVER));
+        if (method === "Input.dispatchMouseEvent" && session.targetId) this.onPointerUsed?.(session.targetId);
         session.pressed.note(method, params);
         return this.command(key, method, params);
       },
@@ -219,6 +227,7 @@ export class Connection {
     } else if (msg.method === "Target.detachedFromTarget") {
       this.drop(msg.params?.sessionId);
     } else if (msg.method === "Target.targetDestroyed") {
+      if (typeof msg.params?.targetId === "string") this.onPointerUsed?.(msg.params.targetId);
       for (const [key, s] of this.sessions) if (key && s.targetId === msg.params?.targetId) this.drop(key);
     }
     this.client.send(text);

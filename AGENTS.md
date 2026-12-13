@@ -7,7 +7,7 @@ Read `README.md` before planning or changing this project. It owns the design, t
 - Never log, print, persist or put into an error message typed text, `insertText` payloads or any CDP message body. Log counts and method names only: password managers and other credential tools may type secrets through this proxy.
 - Keep zero runtime dependencies; Bun built-ins cover everything.
 - Close a tab only when it has an owner (a client created it through the proxy, or a page of an owned tab opened it) and the owner's lease has ended. Never close a tab without an owner. Decide from the recorded state at each check, never from having seen an event.
-- Recognize agent-browser's page functions only by their exact source, copied from the agent-browser version in use. Anything not recognized passes through unchanged.
+- Recognize agent-browser's page functions only by their exact source, copied from the agent-browser version in use. Anything not recognized passes through unchanged by default (when `AGENT_BROWSER_HUMANIZE_STRICT=1` is explicitly enabled and an inspected native agent-browser binary is missing form recognizers, `Input.insertText` fails fast with a CDP `-32000` error).
 - Before using a library or API (CDP methods, Bun, agent-browser), read its current docs, for example with `npx ctx7@latest`.
 - Run `bun run check` and `bun test` before committing. Update `README.md` in the same commit when behaviour, limits or configuration change; documents describe the design, not test results.
 - Run `bun test/integration.ts` after changing input rules and after upgrading agent-browser or Chrome. It launches a Chrome of its own with a temporary profile; do not point it at a browser someone is using (`--upstream`) unless asked.

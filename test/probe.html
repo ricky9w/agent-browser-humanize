@@ -19,6 +19,7 @@
 <p><label for="pw">Password</label> <input id="pw" type="password" autocomplete="off"></p>
 <p><label for="dis">Disabled</label> <input id="dis" type="text" disabled value="locked"></p>
 <div id="editor" contenteditable="true" style="border:1px solid #999;min-height:28px;width:300px;padding:4px"><br></div>
+<p id="drag-text" style="user-select:text;margin:40px 0">Select this entire sentence by dragging across it</p>
 <div id="box"><div>Scrollable box</div></div>
 <div id="filler">Long content</div>
 <div id="bottom">Bottom target</div>
@@ -65,7 +66,7 @@
   document.getElementById("confirm").addEventListener("click", () => { R.dialogs.push(`confirm ${confirm("abh-confirm")}`); });
   const report = () => {
     const $ = (id) => document.getElementById(id);
-    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value, pw: $("pw").value, editor: $("editor").textContent }, btn: $("btn").getBoundingClientRect().toJSON(), bottom: $("bottom").getBoundingClientRect().toJSON(), innerHeight });
+    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value, pw: $("pw").value, editor: $("editor").textContent }, selection: String(getSelection() || ""), btn: $("btn").getBoundingClientRect().toJSON(), dragText: $("drag-text").getBoundingClientRect().toJSON(), bottom: $("bottom").getBoundingClientRect().toJSON(), innerHeight });
     fetch("/report", { method: "POST", body: JSON.stringify(R) }).catch(() => {});
   };
   setInterval(report, 300);

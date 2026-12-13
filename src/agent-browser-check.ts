@@ -67,6 +67,7 @@ export function describeCheck(status: AgentBrowserStatus): string {
 /** Caches the check and re-runs it only when the binary's path, size or mtime changed. Nothing here throws. */
 export class AgentBrowserMonitor {
   private result: AgentBrowserStatus = { error: "not checked yet" };
+  private inspectedJsShim = false;
   private checked?: string;
   private running?: Promise<void>;
 
@@ -85,10 +86,10 @@ export class AgentBrowserMonitor {
     return this.result;
   }
 
-  /** Recognizers missing from the inspected agent-browser binary, or empty when compatible or not inspected. */
+  /** Recognizers missing from the inspected agent-browser binary, or empty when compatible, not inspected, or an unresolved JS shim. */
   missing(): RecognizerName[] {
     const res = this.result;
-    if ("error" in res) return [];
+    if ("error" in res || this.inspectedJsShim) return [];
     return NAMES.filter((n) => !res.recognizers[n]);
   }
 
@@ -112,7 +113,15 @@ export class AgentBrowserMonitor {
     }
     if (key === this.checked) return;
     this.checked = key;
-    this.result = path ? await checkAgentBrowser(path).catch((error: Error) => ({ error: error.message })) : { error: key };
+    if (path) {
+      const head = await Bun.file(path).slice(0, 128).text().catch(() => "");
+      const firstLine = head.split("\n")[0] ?? "";
+      this.inspectedJsShim = path.endsWith(".js") || /^#!.*\bnode\b/.test(firstLine);
+      this.result = await checkAgentBrowser(path).catch((error: Error) => ({ error: error.message }));
+    } else {
+      this.inspectedJsShim = false;
+      this.result = { error: key };
+    }
     this.log(describeCheck(this.result));
   }
 }
