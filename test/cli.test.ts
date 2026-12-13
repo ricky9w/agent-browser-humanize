@@ -18,7 +18,18 @@ const dir = mkdtempSync(join(tmpdir(), "abh-cli-"));
 const chrome = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json([]) });
 const upstream = `127.0.0.1:${chrome.port}`;
 const agentBrowser = new AgentBrowserMonitor(() => {}, { AGENT_BROWSER_HUMANIZE_AGENT_BROWSER: "/nonexistent/agent-browser" });
-const { server } = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser });
+const clearSiteCalls: any[] = [];
+let clearSiteResult: any = { ok: true, domains: ["example.com"], tabsClosed: 1, originsCleared: 3, cookiesDeleted: 2 };
+const { server } = startProxy({
+  port: 0,
+  upstream,
+  humanizer: new Humanizer(fakeClock()),
+  agentBrowser,
+  clearSite: async (req) => {
+    clearSiteCalls.push(req);
+    return clearSiteResult;
+  },
+});
 afterAll(() => {
   server.stop(true);
   chrome.stop(true);
@@ -127,7 +138,7 @@ describe("agent-browser namespaces", () => {
 
 describe("command line", () => {
   test("no command, an unknown one or wrong arguments print the usage and exit 2", async () => {
-    for (const args of [[], ["proxy"], ["serve", "--nope"], ["serve", "--port", "x"], ["runtime"], ["runtime", "on"], ["runtime", "maybe", "s"], ["runtime", "on", "s", "extra"]]) {
+    for (const args of [[], ["proxy"], ["serve", "--nope"], ["serve", "--port", "x"], ["runtime"], ["runtime", "on"], ["runtime", "maybe", "s"], ["runtime", "on", "s", "extra"], ["clear-site"], ["clear-site", "--nope", "x.com"]]) {
       const { code, stderr, stdout } = await cli(args);
       expect({ args, code }).toEqual({ args, code: 2 });
       expect(stderr).toEndWith(USAGE);
@@ -207,5 +218,30 @@ describe("command line", () => {
     expect(await cli(["runtime", "on", "../x"])).toEqual({ stdout: "", stderr: "agent-browser-humanize: invalid session name: ../x", code: 1 });
     bind("abh-down", "T1");
     expect(await cli(["runtime", "on", "abh-down"], { AGENT_BROWSER_HUMANIZE_PORT: "1" })).toEqual({ stdout: "", stderr: "agent-browser-humanize: the proxy is not running on 127.0.0.1:1", code: 1 });
+  });
+
+  test("clear-site calls the control API and formats counts", async () => {
+    clearSiteCalls.length = 0;
+    const env = { AGENT_BROWSER_HUMANIZE_PORT: String(server.port) };
+    expect(await cli(["clear-site", "example.com"], env)).toEqual({
+      stdout: "Cleared 1 domain: 1 tab closed, 3 origins cleared, 2 cookies deleted",
+      stderr: "",
+      code: 0,
+    });
+    expect(clearSiteCalls.at(-1)).toEqual({ domains: ["example.com"], closeTabs: true });
+
+    clearSiteResult = { ok: true, domains: ["x.com", "twitter.com"], tabsClosed: 0, originsCleared: 6, cookiesDeleted: 1 };
+    expect(await cli(["clear-site", "--keep-tabs", "x.com", "twitter.com"], env)).toEqual({
+      stdout: "Cleared 2 domains: 0 tabs closed, 6 origins cleared, 1 cookie deleted",
+      stderr: "",
+      code: 0,
+    });
+    expect(clearSiteCalls.at(-1)).toEqual({ domains: ["x.com", "twitter.com"], closeTabs: false });
+
+    expect(await cli(["clear-site", "x.com"], { AGENT_BROWSER_HUMANIZE_PORT: "1" })).toEqual({
+      stdout: "",
+      stderr: "agent-browser-humanize: the proxy is not running on 127.0.0.1:1",
+      code: 1,
+    });
   });
 });

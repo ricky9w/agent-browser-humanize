@@ -26,6 +26,12 @@ export interface TabLeasesOptions {
   bindings?(): Promise<Binding[]>;
   /** Whether a person has taken over the tab. */
   held?(targetId: string): boolean;
+  /** Live non-default browser context ids; undefined when Chrome does not answer. */
+  contexts?(): Promise<string[] | undefined>;
+  /** Creates a new isolated (ephemeral) browser context and returns its id. */
+  createContext?(): Promise<string>;
+  /** Disposes an isolated browser context (also closing all its tabs). */
+  disposeContext?(contextId: string): Promise<void>;
   ttl?: number;
   now?(): number;
   log?: (line: string) => void;
@@ -36,11 +42,17 @@ export class TabLeases {
   private owners = new Map<string, string>();
   /** Owner to the time its lease ends. */
   private leases = new Map<string, number>();
+  /** Owner to its ephemeral Chrome browserContextId. */
+  private contexts = new Map<string, string>();
+  /** In-flight ensureContext calls, deduplicated per owner. */
+  private creating = new Map<string, Promise<string>>();
   private running?: Promise<void>;
   /** A check was asked for since the running one read the state: it runs once more. */
   private again = false;
   /** Tabs recorded since the running check asked Chrome for its tabs, which its answer may not list yet. */
   private recent = new Set<string>();
+  /** Contexts created since the running check asked Chrome for its contexts. */
+  private recentContexts = new Set<string>();
   private timer?: ReturnType<typeof setInterval>;
   private now: () => number;
   private ttl: number;
@@ -50,9 +62,14 @@ export class TabLeases {
     this.ttl = options.ttl ?? LEASE_MS;
     if (!options.file) return;
     try {
-      const saved = JSON.parse(readFileSync(options.file, "utf8")) as { tabs?: Record<string, string>; leases?: Record<string, number> };
+      const saved = JSON.parse(readFileSync(options.file, "utf8")) as {
+        tabs?: Record<string, string>;
+        leases?: Record<string, number>;
+        contexts?: Record<string, string>;
+      };
       this.owners = new Map(Object.entries(saved.tabs ?? {}));
       this.leases = new Map(Object.entries(saved.leases ?? {}));
+      this.contexts = new Map(Object.entries(saved.contexts ?? {}));
     } catch {
       // No record yet, or an unreadable one: nothing is owned.
     }
@@ -68,6 +85,50 @@ export class TabLeases {
     return this.owners.size;
   }
 
+  get contextSize() {
+    return this.contexts.size;
+  }
+
+  contextOf(owner: string): string | undefined {
+    return this.contexts.get(owner);
+  }
+
+  /** Returns `owner`'s ephemeral browserContextId, creating one in Chrome if absent or stale. */
+  ensureContext(owner: string): Promise<string> {
+    const inflight = this.creating.get(owner);
+    if (inflight) return inflight;
+    const run = (async () => {
+      const existing = this.contexts.get(owner);
+      if (existing) {
+        if (!this.options.contexts) {
+          this.leases.set(owner, this.now() + this.ttl);
+          return existing;
+        }
+        const live = await this.options.contexts();
+        if (!live) throw new Error("Chrome is not reachable");
+        if (live.includes(existing)) {
+          this.leases.set(owner, this.now() + this.ttl);
+          return existing;
+        }
+        // Chrome restarted or dropped the context; recreate cleanly.
+        this.contexts.delete(owner);
+      }
+      if (!this.options.createContext) throw new Error("ephemeral contexts are not configured");
+      const id = await this.options.createContext();
+      this.contexts.set(owner, id);
+      this.recentContexts.add(id);
+      this.leases.set(owner, this.now() + this.ttl);
+      this.save();
+      count("contexts.created");
+      this.options.log?.(`created ephemeral context (${this.contexts.size} active)`);
+      return id;
+    })().finally(() => {
+      this.creating.delete(owner);
+    });
+    this.creating.set(owner, run);
+    return run;
+  }
+
   private tabsOf(owner: string) {
     return [...this.owners].filter(([, o]) => o === owner).map(([tab]) => tab);
   }
@@ -77,7 +138,12 @@ export class TabLeases {
     if (!file) return;
     try {
       mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(`${file}.tmp`, JSON.stringify({ tabs: Object.fromEntries(this.owners), leases: Object.fromEntries(this.leases) }));
+      const data: Record<string, unknown> = {
+        tabs: Object.fromEntries(this.owners),
+        leases: Object.fromEntries(this.leases),
+        ...(this.contexts.size ? { contexts: Object.fromEntries(this.contexts) } : {}),
+      };
+      writeFileSync(`${file}.tmp`, JSON.stringify(data));
       renameSync(`${file}.tmp`, file);
     } catch (error) {
       this.options.log?.(`could not write the tab record: ${error instanceof Error ? error.message : error}`);
@@ -104,17 +170,17 @@ export class TabLeases {
     if (owner) this.leases.set(owner, this.now() + this.ttl);
   }
 
-  /** Keeps `owner`'s tabs for another lease; returns how many it has. An owner without tabs has no lease. */
+  /** Keeps `owner`'s tabs (and ephemeral context, if any) for another lease; returns how many tabs it has. */
   renew(owner: string): number {
     const tabs = this.tabsOf(owner).length;
-    if (tabs) this.leases.set(owner, this.now() + this.ttl);
+    if (tabs || this.contexts.has(owner)) this.leases.set(owner, this.now() + this.ttl);
     return tabs;
   }
 
-  /** Ends `owner`'s lease now; returns how many tabs it had. They are closed at once, unless a person holds one. */
+  /** Ends `owner`'s lease now; returns how many tabs it had. They (and its context) are closed at once, unless held. */
   release(owner: string): number {
     const tabs = this.tabsOf(owner).length;
-    if (tabs) {
+    if (tabs || this.contexts.has(owner)) {
       this.leases.set(owner, 0);
       void this.check();
     }
@@ -137,16 +203,28 @@ export class TabLeases {
   }
 
   private async sweep() {
-    if (!this.owners.size) return;
+    if (!this.owners.size && !this.contexts.size) return;
     this.recent.clear();
-    const [live, bindings] = await Promise.all([this.options.tabs(), this.options.bindings?.() ?? []]);
+    this.recentContexts.clear();
+    const [live, bindings, liveContexts] = await Promise.all([
+      this.options.tabs(),
+      this.options.bindings?.() ?? [],
+      this.contexts.size && this.options.contexts ? this.options.contexts() : Promise.resolve(undefined),
+    ]);
     // Chrome does not answer: nothing is known about its tabs.
     if (!live) return;
     const open = new Set(live);
     for (const tab of this.owners.keys()) if (!open.has(tab) && !this.recent.has(tab)) this.owners.delete(tab);
+    if (liveContexts) {
+      const openContexts = new Set(liveContexts);
+      for (const [owner, ctx] of this.contexts) {
+        if (!openContexts.has(ctx) && !this.recentContexts.has(ctx)) this.contexts.delete(owner);
+      }
+    }
     const now = this.now();
-    for (const owner of new Set(this.owners.values())) {
+    for (const owner of new Set([...this.owners.values(), ...this.contexts.keys()])) {
       const tabs = this.tabsOf(owner);
+      const ctx = this.contexts.get(owner);
       if (tabs.some((tab) => this.options.held?.(tab))) {
         this.leases.set(owner, now + this.ttl);
         continue;
@@ -154,6 +232,20 @@ export class TabLeases {
       const named = bindings.filter((binding) => tabs.includes(binding.targetId));
       const closed = named.length > 0 && named.every((binding) => !binding.pinned);
       if (!closed && (this.leases.get(owner) ?? 0) > now) continue;
+      if (ctx && this.options.disposeContext) {
+        const disposed = await this.options.disposeContext(ctx).then(() => true, () => false);
+        if (disposed) {
+          this.contexts.delete(owner);
+          for (const tab of tabs) this.owners.delete(tab);
+          count("contexts.disposed");
+          if (tabs.length) count("tabs.closed", tabs.length);
+          this.options.log?.(
+            `disposed ephemeral context (${tabs.length} tab(s)): ${closed ? "their session ended with close" : "not used for the length of a lease"}`,
+          );
+        }
+        continue;
+      }
+      if (!tabs.length) continue;
       const done = await Promise.all(tabs.map((tab) => this.options.close(tab).then(() => true, () => false)));
       tabs.forEach((tab, i) => done[i] && this.owners.delete(tab));
       const n = done.filter(Boolean).length;
@@ -161,7 +253,7 @@ export class TabLeases {
       this.options.log?.(`closed ${n} tab(s): ${closed ? "their session ended with close" : "not used for the length of a lease"}`);
     }
     const owning = new Set(this.owners.values());
-    for (const owner of this.leases.keys()) if (!owning.has(owner)) this.leases.delete(owner);
+    for (const owner of this.leases.keys()) if (!owning.has(owner) && !this.contexts.has(owner)) this.leases.delete(owner);
     this.save();
   }
 }

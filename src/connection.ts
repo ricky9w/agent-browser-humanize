@@ -63,6 +63,8 @@ export interface TabEvents {
   created?(targetId: string): void;
   opened?(targetId: string, openerId: string): void;
   used?(targetId: string): void;
+  /** Returns (creating if needed) an ephemeral browserContextId to inject into Target.createTarget. */
+  ephemeralContext?(): Promise<string>;
 }
 
 export class Connection {
@@ -145,11 +147,31 @@ export class Connection {
       count("Page.bringToFront.answered");
       return this.reply(msg, {});
     }
-    const p = msg.params;
-    if (msg.method === "Target.createTarget") this.creating.add(msg.id);
-    if (msg.method === "Target.createTarget" && typeof p === "object" && p && p.newWindow !== true && p.background === undefined && p.focus !== true) {
-      count("target.background");
-      return this.upstream.send(JSON.stringify({ ...msg, params: { ...p, background: true } }));
+    if (msg.method === "Target.createTarget") {
+      const p = typeof msg.params === "object" && msg.params ? msg.params : undefined;
+      const addBg = !!p && p.newWindow !== true && p.background === undefined && p.focus !== true;
+      const needContext = !!this.tabs.ephemeralContext && p?.browserContextId === undefined;
+      this.creating.add(msg.id);
+      if (needContext) {
+        this.tabs.ephemeralContext!().then(
+          (browserContextId) => {
+            if (this.closed) return;
+            if (addBg) count("target.background");
+            count("target.ephemeral");
+            this.upstream.send(JSON.stringify({ ...msg, params: { ...(p ?? {}), ...(addBg ? { background: true } : {}), browserContextId } }));
+          },
+          (error) => {
+            this.creating.delete(msg.id);
+            this.reply(msg, undefined, error);
+          },
+        );
+        return;
+      }
+      if (addBg) {
+        count("target.background");
+        return this.upstream.send(JSON.stringify({ ...msg, params: { ...p, background: true } }));
+      }
+      return this.upstream.send(text);
     }
     if (msg.method === "Target.attachToTarget" && typeof msg.params?.targetId === "string") {
       this.attaching.set(msg.id, msg.params.targetId);

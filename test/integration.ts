@@ -684,6 +684,63 @@ async function rebrowser() {
   check("green again after runtime off", again?.[1] === "🟢", again ? `${again[1]} ${again[2]}` : "row not found");
 }
 
+async function clearSiteAndEphemeral() {
+  console.log("\n=== clear-site & ephemeral browser contexts ===");
+  const origin = `http://127.0.0.1:${probe.port}`;
+  // Seed default profile with probe localStorage + cookie, plus an unrelated cookie that must survive clear-site.
+  await ab("open", probeUrl("clear-seed"));
+  await ab("eval", `localStorage.setItem("abh_clear", "dirty"); document.cookie = "abh_c=1; path=/";`);
+  const d = await direct();
+  try {
+    await d.send("Storage.setCookies", {
+      cookies: [{ name: "keep_cookie", value: "stay", domain: "keep.test", path: "/", secure: true }],
+    });
+  } finally {
+    d.close();
+  }
+
+  // B9: Ephemeral session sees empty storage & cookies and does not leak into default profile.
+  const ephName = `${session}-eph`;
+  const ephEnv = { AGENT_BROWSER_CDP_HEADERS: JSON.stringify({ "X-Humanize-Owner": ephName, "X-Humanize-Ephemeral": "1" }) };
+  await run([agentBrowser, "--session", ephName, "--cdp", port, "open", probeUrl("eph")], ephEnv);
+  const h1 = await health();
+  check("ephemeral session creates an isolated browser context", h1.contexts === 1, `contexts=${h1.contexts}`);
+  const parseEvalJson = (raw: string): any => {
+    const line = raw.split("\n")[0] ?? "";
+    const first = JSON.parse(line);
+    return typeof first === "string" ? JSON.parse(first) : first;
+  };
+  const ephRead = await run([agentBrowser, "--session", ephName, "--cdp", port, "eval", `JSON.stringify({ ls: localStorage.getItem("abh_clear"), c: document.cookie })`], ephEnv);
+  const ephVal = parseEvalJson(ephRead.out);
+  check("ephemeral context sees empty localStorage and cookies", ephVal.ls === null && ephVal.c === "", ephRead.out);
+  await run([agentBrowser, "--session", ephName, "--cdp", port, "eval", `localStorage.setItem("abh_eph_only", "secret");`], ephEnv);
+  const defCheck = await ab("eval", `String(localStorage.getItem("abh_eph_only"))`);
+  check("ephemeral storage does not leak into default profile", defCheck.out.includes("null"), defCheck.out);
+  await run([agentBrowser, "--session", ephName, "--cdp", port, "close"], ephEnv);
+  await fetch(`http://127.0.0.1:${port}/__humanize/lease/${ephName}`, { method: "DELETE" });
+  const disposed = await until(async () => (await health()).contexts === 0, "ephemeral context to be disposed", 5_000).catch(() => false);
+  check("ephemeral context is disposed on lease release", disposed === true);
+
+  // B8: clear-site wipes probe origin storage & cookie while preserving keep.test cookie.
+  const cleared = await run([process.execPath, join(root, "src/cli.ts"), "clear-site", origin], { AGENT_BROWSER_HUMANIZE_PORT: port });
+  check("clear-site CLI succeeds and reports closed tab and deleted cookie", cleared.code === 0 && /Cleared 1 domain: [1-9]\d* tabs? closed/.test(cleared.out) && /[1-9]\d* cookies? deleted/.test(cleared.out), cleared.out);
+
+  // Reopen probe in a fresh tab (previous tab was closed by clear-site) and verify storage & cookie are gone.
+  await ab("tab", "new", probeUrl("clear-after"));
+  const afterRead = await ab("eval", `JSON.stringify({ ls: localStorage.getItem("abh_clear"), c: document.cookie })`);
+  const afterVal = parseEvalJson(afterRead.out);
+  check("clear-site wiped localStorage and cookie for target origin", afterVal.ls === null && afterVal.c === "", afterRead.out);
+
+  const d2 = await direct();
+  try {
+    const { cookies } = await d2.send("Storage.getCookies");
+    const keepStillThere = Array.isArray(cookies) && cookies.some((c: any) => c.domain === "keep.test" && c.name === "keep_cookie");
+    check("clear-site preserves cookies of unrelated domains", keepStillThere);
+  } finally {
+    d2.close();
+  }
+}
+
 /** Closes the sessions, stops the proxy and the probe, quits Chrome and deletes the work directory with its profile. */
 let cleaning: Promise<void> | undefined;
 const cleanup = () =>
@@ -725,6 +782,7 @@ try {
   await runtimeDomain();
   await tabSwitch();
   await holdHandoff();
+  await clearSiteAndEphemeral();
   if (opt.external) await rebrowser();
 } catch (error) {
   failures++;

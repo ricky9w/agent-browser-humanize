@@ -8,16 +8,28 @@ import { TabLeases } from "../src/tabs.ts";
 /** A browser with `tabs` open and agent-browser bindings in `bindings`, on a clock of its own; records the tabs closed. */
 function setup(tabs: string[], bindings: Binding[] = [], file?: string) {
   const closed: string[] = [];
+  const disposed: string[] = [];
+  let nextCtx = 1;
   const state = {
     tabs: tabs as string[] | undefined,
     bindings,
     held: new Set<string>(),
+    contexts: [] as string[] | undefined,
     now: 0,
     /** Chrome's list of tabs for one test's own timing; otherwise `tabs`. */
     list: undefined as (() => Promise<string[] | undefined>) | undefined,
     close: async (id: string) => {
       closed.push(id);
       state.tabs = state.tabs?.filter((t) => t !== id);
+    },
+    createContext: async () => {
+      const id = `CTX${nextCtx++}`;
+      state.contexts?.push(id);
+      return id;
+    },
+    disposeContext: async (id: string) => {
+      disposed.push(id);
+      if (state.contexts) state.contexts = state.contexts.filter((c) => c !== id);
     },
   };
   const open = () =>
@@ -26,11 +38,14 @@ function setup(tabs: string[], bindings: Binding[] = [], file?: string) {
       bindings: async () => state.bindings,
       tabs: async () => (state.list ? state.list() : state.tabs),
       close: (id) => state.close(id),
+      contexts: async () => state.contexts,
+      createContext: () => state.createContext(),
+      disposeContext: (id) => state.disposeContext(id),
       held: (id) => state.held.has(id),
       ttl: 1000,
       now: () => state.now,
     });
-  return { leases: open(), open, closed, state };
+  return { leases: open(), open, closed, disposed, state };
 }
 
 describe("TabLeases", () => {
@@ -219,6 +234,74 @@ describe("TabLeases", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("ephemeral contexts are created once per owner, deduplicated, recreated if Chrome drops them, and persisted", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "abh-ctx-"));
+    try {
+      const { leases, open, state } = setup(["T1"], [], join(dir, "tabs.json"));
+      const [c1, c2] = await Promise.all([leases.ensureContext("eph"), leases.ensureContext("eph")]);
+      expect(c1).toBe("CTX1");
+      expect(c2).toBe("CTX1");
+      expect(leases.contextSize).toBe(1);
+      expect(leases.contextOf("eph")).toBe("CTX1");
+      // Reload from disk: still remembers CTX1.
+      const next = open();
+      expect(next.contextSize).toBe(1);
+      expect(await next.ensureContext("eph")).toBe("CTX1");
+      // Chrome restarted and lost CTX1: ensureContext recreates it.
+      state.contexts = [];
+      expect(await next.ensureContext("eph")).toBe("CTX2");
+      expect(next.contextOf("eph")).toBe("CTX2");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ephemeral contexts are disposed on lease expiry, close, or release (even with 0 tabs), but kept while held", async () => {
+    const { leases, disposed, state } = setup(["T1", "T2"], [{ targetId: "T1", pinned: true }]);
+    const c1 = await leases.ensureContext("a");
+    leases.add("T1", "a");
+    const c2 = await leases.ensureContext("b");
+    leases.add("T2", "b");
+
+    // Held tab prevents disposal even after close + expiry.
+    state.held.add("T1");
+    state.bindings = [{ targetId: "T1", pinned: false }];
+    state.now = 2000;
+    await leases.check();
+    expect(disposed).toEqual([c2]);
+    expect(leases.contextOf("a")).toBe(c1);
+    expect(leases.contextOf("b")).toBeUndefined();
+
+    // Once unheld, pinned:false disposes a's context.
+    state.held.clear();
+    await leases.check();
+    expect(disposed).toEqual([c2, c1]);
+    expect(leases.contextSize).toBe(0);
+
+    // Context with 0 tabs is still disposed by release(owner).
+    const c3 = await leases.ensureContext("c");
+    expect(leases.release("c")).toBe(0);
+    await leases.check();
+    expect(disposed).toEqual([c2, c1, c3]);
+    expect(leases.contextSize).toBe(0);
+  });
+
+  test("failed context disposal is retried on the next check", async () => {
+    const { leases, state } = setup(["T1"]);
+    let attempts = 0;
+    state.disposeContext = async () => {
+      attempts++;
+      throw new Error("busy");
+    };
+    await leases.ensureContext("a");
+    leases.add("T1", "a");
+    leases.release("a");
+    await leases.check();
+    await leases.check();
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(leases.contextSize).toBe(1);
   });
 });
 
