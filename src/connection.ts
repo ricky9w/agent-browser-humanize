@@ -3,7 +3,8 @@
 // are never logged.
 import { Pressed, TAKEN_OVER, isAction } from "./hold.ts";
 import { InputState, type Cdp, type Humanizer } from "./humanize.ts";
-import type { Point } from "./motion.ts";
+import { quadRect, type Point } from "./motion.ts";
+import { shouldIsolateEvaluate } from "./recognize.ts";
 import { count } from "./stats.ts";
 
 export interface Socket {
@@ -19,8 +20,20 @@ export interface Focus {
 
 /** Ids of the proxy's own commands. agent-browser counts its ids up from 1. */
 const FIRST_PROXY_ID = 1_000_000_000;
-/** Events that change which session belongs to which target. */
-const TARGET_EVENTS = new Set(["Target.attachedToTarget", "Target.detachedFromTarget", "Target.targetDestroyed", "Target.targetCreated"]);
+/** Timeout (ms) for auxiliary CDP queries (isolated world creation, OOPIF frame offset). */
+const AUX_TIMEOUT_MS = 2_000;
+/** Timeout (ms) for OOPIF frame-offset DOM queries before failing open. */
+const FRAME_OFFSET_TIMEOUT_MS = 1_000;
+/** Events that change session/target topology or invalidate a session's isolated world. */
+const UPSTREAM_EVENTS = new Set([
+  "Target.attachedToTarget",
+  "Target.detachedFromTarget",
+  "Target.targetDestroyed",
+  "Target.targetCreated",
+  "Page.frameNavigated",
+]);
+/** Chrome CDP error messages indicating a cached isolated execution context was destroyed or navigated away. */
+const STALE_CONTEXT = /cannot find context|execution context/i;
 
 export class CdpError extends Error {
   constructor(readonly error: { code: number; message: string }) {
@@ -41,14 +54,29 @@ class Session {
   /** What the proxy pressed on this session and has not released. */
   pressed = new Pressed();
   queue: Promise<unknown> = Promise.resolve();
+  /** Monotonic revision of the last pointer update on this session (for OOPIF/parent sync). */
+  pointerRev = 0;
+  /** Lazily created isolated V8 execution context for this session's root frame. */
+  isolatedWorld?: Promise<number | undefined>;
   /** `type` is the target's type ("page", "iframe", "worker", ...) when known. */
-  constructor(readonly targetId?: string, readonly type?: string, pointer?: Point) {
+  constructor(
+    readonly targetId?: string,
+    readonly type?: string,
+    pointer?: Point,
+    readonly parentSession?: string,
+    readonly rootTargetId?: string,
+  ) {
     if (pointer) this.input.pointer = { ...pointer };
   }
 
   /** Not known to be anything but a page. */
   get maybePage() {
     return this.type === undefined || this.type === "page";
+  }
+
+  /** Frame-backed target that supports Page.createIsolatedWorld. */
+  get canIsolate() {
+    return this.type === undefined || this.type === "page" || this.type === "iframe";
   }
 }
 
@@ -75,6 +103,7 @@ export class Connection {
   private sessions = new Map<string, Session>(); // "" is the socket's own session
   private runtimeTargets = new Set<string>(); // targets whose Runtime the control API turned on
   private focusTargets = new Set<string>(); // targets retained with the focus keeper
+  private pointerSeq = 0;
   private closed = false;
 
   /**
@@ -92,9 +121,60 @@ export class Connection {
     private initialPointer?: (targetId: string) => Point | undefined,
     private mismatch?: (method: string, params: Record<string, any> | undefined) => string | undefined,
     private onPointerUsed?: (targetId: string) => void,
+    private isolatedWorlds = true,
   ) {
     const page = /^\/devtools\/page\/([^/?]+)/.exec(path)?.[1];
-    this.sessions.set("", new Session(page, page ? "page" : "browser", page ? this.initialPointer?.(page) : undefined));
+    const ptr = page ? this.initialPointer?.(page) : undefined;
+    const root = new Session(page, page ? "page" : "browser", ptr, undefined, page);
+    if (ptr) root.pointerRev = ++this.pointerSeq;
+    this.sessions.set("", root);
+  }
+
+  /** Whether the session's target or its enclosing page target is currently held by a person. */
+  private isHeld(s: Session): boolean {
+    return (!!s.targetId && this.held(s.targetId)) || (!!s.rootTargetId && this.held(s.rootTargetId));
+  }
+
+  /** Finds the enclosing root page session for a child OOPIF session, if attached on this connection. */
+  private rootSession(s: Session): Session | undefined {
+    if (!s.rootTargetId) return undefined;
+    for (const candidate of this.sessions.values()) {
+      if (candidate.targetId === s.rootTargetId && candidate.maybePage) return candidate;
+    }
+    return undefined;
+  }
+
+  /**
+   * Resolves the cumulative (left, top) viewport offset of an OOPIF session relative to its root page by walking
+   * `parentSession` links with `DOM.getFrameOwner` + `DOM.getBoxModel`. Fails open with `undefined` on any error.
+   */
+  private async frameOffset(key: string): Promise<Point | undefined> {
+    let curKey: string | undefined = key;
+    let x = 0;
+    let y = 0;
+    const visited = new Set<string>();
+    while (curKey) {
+      if (visited.has(curKey)) return undefined;
+      visited.add(curKey);
+      const cur = this.sessions.get(curKey);
+      if (!cur || cur.type !== "iframe" || !cur.targetId || !cur.parentSession) break;
+      const parentKey = cur.parentSession;
+      try {
+        const owner = await this.commandTimed(parentKey, "DOM.getFrameOwner", { frameId: cur.targetId }, FRAME_OFFSET_TIMEOUT_MS);
+        const backendNodeId = owner?.backendNodeId;
+        if (typeof backendNodeId !== "number") return undefined;
+        const box = await this.commandTimed(parentKey, "DOM.getBoxModel", { backendNodeId }, FRAME_OFFSET_TIMEOUT_MS);
+        const content = box?.model?.content;
+        if (!Array.isArray(content) || content.length < 8) return undefined;
+        const rect = quadRect(content);
+        x += rect.left;
+        y += rect.top;
+      } catch {
+        return undefined;
+      }
+      curKey = parentKey;
+    }
+    return { x, y };
   }
 
   fromClient(text: string) {
@@ -108,9 +188,11 @@ export class Connection {
     const key: string = msg.sessionId ?? "";
     const session = this.session(key);
     if (session.targetId) this.tabs.used?.(session.targetId);
-    // Actions on a tab a person has taken over wait until they hand it back; reading it goes on.
-    const target = msg.method === "Target.closeTarget" ? msg.params?.targetId : session.targetId;
-    if (typeof target === "string" && this.held(target) && isAction(msg.method, msg.params)) {
+    // Actions on a tab (or any OOPIF inside it) a person has taken over wait until they hand it back; reading goes on.
+    const closeTarget = msg.method === "Target.closeTarget" ? msg.params?.targetId : undefined;
+    const blocked =
+      typeof closeTarget === "string" ? this.held(closeTarget) : this.isHeld(session);
+    if (blocked && isAction(msg.method, msg.params)) {
       count("hold.refused");
       return this.reply(msg, undefined, new CdpError(TAKEN_OVER));
     }
@@ -182,17 +264,68 @@ export class Connection {
       return this.reply(msg, undefined, new CdpError({ code: -32000, message: mismatchErr }));
     }
     const job = this.humanizer.match(msg.method, msg.params);
-    if (!job) return this.upstream.send(text);
+    if (!job) {
+      if (this.isolatedWorlds && session.canIsolate) {
+        if (
+          msg.method === "DOM.resolveNode" &&
+          msg.params?.executionContextId === undefined &&
+          (msg.params?.backendNodeId !== undefined || msg.params?.nodeId !== undefined)
+        ) {
+          void this.runIsolated(msg, key, session, "executionContextId", "isolated.resolveNode");
+          return;
+        }
+        if (msg.method === "Runtime.evaluate" && shouldIsolateEvaluate(msg.params)) {
+          void this.runIsolated(msg, key, session, "contextId", "isolated.evaluate");
+          return;
+        }
+      }
+      return this.upstream.send(text);
+    }
     // Input in progress when a hold starts stops at its next step.
     const cdp: Cdp = {
       send: (method, params) => {
-        if (session.targetId && this.held(session.targetId)) return Promise.reject(new CdpError(TAKEN_OVER));
-        if (method === "Input.dispatchMouseEvent" && session.targetId) this.onPointerUsed?.(session.targetId);
+        if (this.isHeld(session)) return Promise.reject(new CdpError(TAKEN_OVER));
+        if (method === "Input.dispatchMouseEvent") {
+          const usedTarget = session.rootTargetId ?? session.targetId;
+          if (usedTarget) this.onPointerUsed?.(usedTarget);
+        }
         session.pressed.note(method, params);
         return this.command(key, method, params);
       },
     };
-    const run = session.queue.then(() => job(cdp, session.input));
+    const isMouse = msg.method === "Input.dispatchMouseEvent";
+    const isOopifMouse = isMouse && session.type === "iframe" && !!session.parentSession;
+    const run = session.queue.then(async () => {
+      let offset: Point | undefined;
+      const root = isOopifMouse ? this.rootSession(session) : undefined;
+      if (isOopifMouse && root?.input.pointer && root.pointerRev > session.pointerRev) {
+        offset = await this.frameOffset(key);
+        if (offset) {
+          session.input.pointer = {
+            x: Math.round(root.input.pointer.x - offset.x),
+            y: Math.round(root.input.pointer.y - offset.y),
+          };
+          session.input.client = session.input.chosen = undefined;
+          count("oopif.pointer.synced");
+        }
+      }
+      const result = await job(cdp, session.input);
+      if (isMouse && session.input.pointer) {
+        session.pointerRev = ++this.pointerSeq;
+        if (isOopifMouse && root) {
+          const off = offset ?? (await this.frameOffset(key));
+          if (off) {
+            root.input.pointer = {
+              x: Math.round(session.input.pointer.x + off.x),
+              y: Math.round(session.input.pointer.y + off.y),
+            };
+            root.input.client = root.input.chosen = undefined;
+            root.pointerRev = session.pointerRev;
+          }
+        }
+      }
+      return result;
+    });
     session.queue = run.catch(() => undefined);
     run.then(
       (result) => this.reply(msg, result),
@@ -213,7 +346,7 @@ export class Connection {
     const id = /^\{"id":(\d+)/.exec(head)?.[1];
     if (id !== undefined && !this.pending.has(Number(id)) && !this.attaching.has(Number(id)) && !this.creating.has(Number(id))) return this.client.send(text);
     const method = /^\{"method":"([^"]+)"/.exec(head)?.[1];
-    if (method !== undefined && !TARGET_EVENTS.has(method)) return this.client.send(text);
+    if (method !== undefined && !UPSTREAM_EVENTS.has(method)) return this.client.send(text);
     let msg: any;
     try {
       msg = JSON.parse(text);
@@ -235,7 +368,10 @@ export class Connection {
       this.attaching.delete(msg.id);
       const sessionId = msg.result?.sessionId;
       if (targetId && typeof sessionId === "string" && !this.sessions.has(sessionId)) {
-        this.sessions.set(sessionId, new Session(targetId, undefined, this.initialPointer?.(targetId)));
+        const ptr = this.initialPointer?.(targetId);
+        const s = new Session(targetId, undefined, ptr, undefined, targetId);
+        if (ptr) s.pointerRev = ++this.pointerSeq;
+        this.sessions.set(sessionId, s);
       }
     } else if (msg.method === "Target.targetCreated") {
       this.opened(msg.params?.targetInfo);
@@ -243,14 +379,26 @@ export class Connection {
       const { sessionId, targetInfo } = msg.params ?? {};
       this.opened(targetInfo);
       if (typeof sessionId === "string") {
-        const pointer = targetInfo?.type === "page" && typeof targetInfo?.targetId === "string" ? this.initialPointer?.(targetInfo.targetId) : undefined;
-        this.sessions.set(sessionId, new Session(targetInfo?.targetId, targetInfo?.type, pointer));
+        const parentKey = typeof msg.sessionId === "string" && msg.sessionId ? msg.sessionId : undefined;
+        const parent = parentKey ? this.sessions.get(parentKey) : undefined;
+        const isPage = targetInfo?.type === "page";
+        const targetId = typeof targetInfo?.targetId === "string" ? targetInfo.targetId : undefined;
+        const rootTargetId = parent?.rootTargetId ?? parent?.targetId ?? (isPage ? targetId : undefined);
+        const pointer = isPage && targetId ? this.initialPointer?.(targetId) : undefined;
+        const s = new Session(targetId, targetInfo?.type, pointer, parentKey, rootTargetId);
+        if (pointer) s.pointerRev = ++this.pointerSeq;
+        this.sessions.set(sessionId, s);
       }
     } else if (msg.method === "Target.detachedFromTarget") {
       this.drop(msg.params?.sessionId);
     } else if (msg.method === "Target.targetDestroyed") {
       if (typeof msg.params?.targetId === "string") this.onPointerUsed?.(msg.params.targetId);
       for (const [key, s] of this.sessions) if (key && s.targetId === msg.params?.targetId) this.drop(key);
+    } else if (msg.method === "Page.frameNavigated") {
+      if (!msg.params?.frame?.parentId) {
+        const s = this.sessions.get(msg.sessionId ?? "");
+        if (s) s.isolatedWorld = undefined;
+      }
     }
     this.client.send(text);
   }
@@ -266,12 +414,12 @@ export class Connection {
   }
 
   /**
-   * A person has taken over `targetId`: releases the buttons and keys the proxy holds pressed there, and starts the
-   * input state afresh, since the person moves the pointer.
+   * A person has taken over `targetId`: releases the buttons and keys the proxy holds pressed there (including any
+   * child OOPIF sessions), and starts the input state afresh, since the person moves the pointer.
    */
   takenOver(targetId: string) {
     for (const [key, s] of this.sessions) {
-      if (s.targetId !== targetId) continue;
+      if (s.targetId !== targetId && s.rootTargetId !== targetId) continue;
       for (const [method, params] of s.pressed.release()) this.command(key, method, params).catch(() => undefined);
       s.input = new InputState();
     }
@@ -280,10 +428,15 @@ export class Connection {
   /** Seeds the pointer position of every session on `targetId` after a person hands the tab back. */
   handedBack(targetId: string, point: Point) {
     const p = { x: Math.round(point.x), y: Math.round(point.y) };
+    const rev = ++this.pointerSeq;
     for (const s of this.sessions.values()) {
-      if (s.targetId !== targetId) continue;
-      s.input.pointer = { ...p };
-      s.input.client = s.input.chosen = undefined;
+      if (s.targetId === targetId) {
+        s.input.pointer = { ...p };
+        s.input.client = s.input.chosen = undefined;
+        s.pointerRev = rev;
+      } else if (s.rootTargetId === targetId) {
+        s.input.pointer = s.input.client = s.input.chosen = undefined;
+      }
     }
   }
 
@@ -355,6 +508,77 @@ export class Connection {
       this.focusTargets.delete(targetId);
       this.focus.release(targetId);
     }
+  }
+
+  /** Lazily creates and caches an isolated V8 world for `session`'s root frame. */
+  private getIsolatedWorld(key: string, s: Session): Promise<number | undefined> {
+    if (s.isolatedWorld) return s.isolatedWorld;
+    const promise = (async (): Promise<number | undefined> => {
+      try {
+        const tree = await this.commandTimed(key, "Page.getFrameTree", undefined, AUX_TIMEOUT_MS);
+        const frameId = tree?.frameTree?.frame?.id;
+        if (typeof frameId !== "string" || !frameId) return undefined;
+        const created = await this.commandTimed(key, "Page.createIsolatedWorld", { frameId, worldName: "" }, AUX_TIMEOUT_MS);
+        const ctx = created?.executionContextId;
+        if (typeof ctx !== "number") return undefined;
+        count("isolated.world.created");
+        return ctx;
+      } catch {
+        return undefined;
+      }
+    })();
+    s.isolatedWorld = promise;
+    void promise.then((ctx) => {
+      if (ctx === undefined && s.isolatedWorld === promise) s.isolatedWorld = undefined;
+    });
+    return promise;
+  }
+
+  /**
+   * Executes a recognized DOM/read command inside `session`'s isolated world, retrying once on stale context errors
+   * and falling back cleanly to the original main-world command if isolation is unavailable or rejected.
+   */
+  private async runIsolated(
+    msg: { id: number; method: string; params?: Record<string, unknown>; sessionId?: string },
+    key: string,
+    s: Session,
+    field: "contextId" | "executionContextId",
+    counter: string,
+  ) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ctx = await this.getIsolatedWorld(key, s);
+      if (ctx === undefined) break;
+      try {
+        const result = await this.command(key, msg.method, { ...(msg.params ?? {}), [field]: ctx });
+        count(counter);
+        return this.reply(msg, result);
+      } catch (error) {
+        if (attempt === 0 && error instanceof CdpError && STALE_CONTEXT.test(error.error.message)) {
+          s.isolatedWorld = undefined;
+          continue;
+        }
+        break;
+      }
+    }
+    count("isolated.fallback");
+    try {
+      const result = await this.command(key, msg.method, msg.params);
+      this.reply(msg, result);
+    } catch (error) {
+      this.reply(msg, undefined, error);
+    }
+  }
+
+  /** Sends a command of the proxy's own with a timeout so auxiliary queries never stall a session. */
+  private commandTimed(key: string, method: string, params: Record<string, unknown> | undefined, timeoutMs: number): Promise<any> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      this.command(key, method, params),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${method} timed out`)), timeoutMs);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
   }
 
   /** Sends a command of the proxy's own; its response is consumed here. */

@@ -30,6 +30,8 @@ export interface ProxyOptions {
   holds?: Holds;
   /** When true, missing form recognizers in the inspected agent-browser binary fail fast on Input.insertText instead of warning only. */
   strict?: boolean;
+  /** When true (default), recognized agent-browser DOM/read calls run in a per-session isolated world instead of the main world. */
+  isolatedWorlds?: boolean;
   /** Clears per-site storage and cookies in Chrome's default profile. */
   clearSite?: (req: ClearSiteRequest) => Promise<ClearSiteResult>;
   log?: (line: string) => void;
@@ -132,6 +134,7 @@ export function startProxy({
   humanizer,
   agentBrowser,
   strict = false,
+  isolatedWorlds = true,
   log = () => {},
   keeper = new FocusKeeper(upstream, { log }),
   holds = new Holds(),
@@ -352,7 +355,7 @@ export function startProxy({
         const onPointerUsed = (id: string) => {
           handedBackPointers.delete(id);
         };
-        conn = ws.data.conn = new Connection(ws.data.path, client, up, humanizer, keeper, events, (id) => holds.has(id), initialPointer, mismatch, onPointerUsed);
+        conn = ws.data.conn = new Connection(ws.data.path, client, up, humanizer, keeper, events, (id) => holds.has(id), initialPointer, mismatch, onPointerUsed, isolatedWorlds);
         connections.add(conn);
         log(`client connected (${connections.size} open)`);
         void agentBrowser?.refresh();

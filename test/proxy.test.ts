@@ -783,7 +783,7 @@ describe("holds", () => {
       { id: 60, method: "DOM.getDocument", params: { depth: -1 }, sessionId: "S1" },
       { id: 61, method: "Accessibility.getFullAXTree", sessionId: "S1" },
       { id: 62, method: "Page.captureScreenshot", params: { format: "png" }, sessionId: "S1" },
-      { id: 63, method: "Runtime.evaluate", params: { expression: "document.title" }, sessionId: "S1" },
+      { id: 63, method: "Runtime.evaluate", params: { expression: "window.__read" }, sessionId: "S1" },
       { id: 64, method: "Runtime.callFunctionOn", params: { functionDeclaration: "function() { return this.innerText || ''; }", objectId: "o1" }, sessionId: "S1" },
       { id: 65, method: "Input.dispatchTouchEvent", params: { type: "touchStart", touchPoints: [] }, sessionId: "S2" },
       { id: 66, method: "Target.closeTarget", params: { targetId: "T2" } },
@@ -1039,5 +1039,219 @@ describe("ephemeral browser contexts & clear-site API", () => {
       throw new ClearSiteError(502, "Chrome is not reachable");
     };
     expect((await postClear({ domains: ["x.com"] })).status).toBe(502);
+  });
+});
+
+describe("OOPIF hold propagation & pointer coordinate bridging (D4)", () => {
+  const TAB = "11111111111111111111111111111111";
+  const IFRAME = "22222222222222222222222222222222";
+  const NESTED = "33333333333333333333333333333333";
+
+  const attachTree = async () => {
+    const c = await connect("/devtools/browser/abc");
+    c.emit({ method: "Target.attachedToTarget", params: { sessionId: "P1", targetInfo: { targetId: TAB, type: "page" } } });
+    // OOPIF attached on parent session P1 (including nested OOPIF on F1).
+    c.emit({ sessionId: "P1", method: "Target.attachedToTarget", params: { sessionId: "F1", targetInfo: { targetId: IFRAME, type: "iframe" } } });
+    c.emit({ sessionId: "F1", method: "Target.attachedToTarget", params: { sessionId: "F2", targetInfo: { targetId: NESTED, type: "iframe" } } });
+    await until(() => c.messages.length === 3);
+    return c;
+  };
+
+  test("holding parent tab refuses actions on OOPIF and nested OOPIF, releases pressed inputs, and resets pointer on handback", async () => {
+    const c = await attachTree();
+    // Press a key inside the OOPIF before the hold starts.
+    c.send({ id: 1, method: "Input.dispatchKeyEvent", params: { type: "keyDown", key: "a", code: "KeyA" }, sessionId: "F1" });
+    await until(() => received.some((m) => m.sessionId === "F1" && m.method === "Input.dispatchKeyEvent"));
+    c.emit({ id: received.at(-1).id, result: {}, sessionId: "F1" });
+    await until(() => c.messages.length === 4);
+
+    const beforeRelease = received.length;
+    expect((await fetch(`${base}/__humanize/hold/${TAB}?ttl=15`, { method: "PUT" })).status).toBe(200);
+    // takenOver releases pressed key on the child OOPIF session too.
+    await until(() => received.length >= beforeRelease + 1);
+    expect(received.slice(beforeRelease).some((m) => m.sessionId === "F1" && m.method === "Input.dispatchKeyEvent" && m.params.type === "keyUp")).toBe(true);
+
+    // Actions on both direct and nested OOPIFs are refused with TAKEN_OVER.
+    c.send({ id: 2, method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 10, y: 10 }, sessionId: "F1" });
+    c.send({ id: 3, method: "Page.navigate", params: { url: "https://example.com/" }, sessionId: "F2" });
+    await until(() => c.messages.length === 6);
+    expect(c.messages[4]).toEqual({ id: 2, sessionId: "F1", error: TAKEN_OVER });
+    expect(c.messages[5]).toEqual({ id: 3, sessionId: "F2", error: TAKEN_OVER });
+
+    // Reads inside OOPIF still pass through while held.
+    const sentBeforeRead = received.length;
+    c.send({ id: 4, method: "DOM.getDocument", params: { depth: 1 }, sessionId: "F1" });
+    await until(() => received.length === sentBeforeRead + 1);
+    expect(received.at(-1)).toMatchObject({ id: 4, method: "DOM.getDocument", sessionId: "F1" });
+
+    // Release hold with handed-back pointer; actions on OOPIF resume.
+    expect((await fetch(`${base}/__humanize/hold/${TAB}?x=200&y=150`, { method: "DELETE" })).status).toBe(200);
+    const sentBeforeResume = received.length;
+    c.send({ id: 5, method: "Page.navigate", params: { url: "https://example.com/ok" }, sessionId: "F1" });
+    await until(() => received.length === sentBeforeResume + 1);
+    expect(received.at(-1)).toMatchObject({ id: 5, method: "Page.navigate", sessionId: "F1" });
+    await c.close();
+  });
+
+  test("pointer coordinates sync from parent page into OOPIF and back to parent page", async () => {
+    const c = await attachTree();
+    const synced0 = await stat("oopif.pointer.synced");
+
+    // 1. Seed parent page pointer via handed-back hold release at (300, 260).
+    expect((await fetch(`${base}/__humanize/hold/${TAB}?ttl=15`, { method: "PUT" })).status).toBe(200);
+    expect((await fetch(`${base}/__humanize/hold/${TAB}?x=300&y=260`, { method: "DELETE" })).status).toBe(200);
+
+    // 2. Move inside OOPIF F1 to local (50, 40). Frame F1 sits at (100, 200) in P1.
+    //    Expected translated start in F1: (300-100, 260-200) = (200, 60).
+    c.send({ id: 10, method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 50, y: 40 }, sessionId: "F1" });
+    await until(() => received.some((m) => m.sessionId === "P1" && m.method === "DOM.getFrameOwner"));
+    const ownerReq = received.find((m) => m.sessionId === "P1" && m.method === "DOM.getFrameOwner");
+    expect(ownerReq.params).toEqual({ frameId: IFRAME });
+    c.emit({ id: ownerReq.id, sessionId: "P1", result: { backendNodeId: 77 } });
+
+    await until(() => received.some((m) => m.sessionId === "P1" && m.method === "DOM.getBoxModel"));
+    const boxReq = received.find((m) => m.sessionId === "P1" && m.method === "DOM.getBoxModel");
+    c.emit({ id: boxReq.id, sessionId: "P1", result: { model: { content: [100, 200, 400, 200, 400, 400, 100, 400] } } });
+
+    // Answer all proxy commands on F1 (aimPoint DOM lookups + humanized mouseMoved steps).
+    const seenIds = new Set<number>([ownerReq.id, boxReq.id]);
+    await until(() => {
+      for (const m of received) {
+        if (m.id < 1_000_000_000 || seenIds.has(m.id)) continue;
+        seenIds.add(m.id);
+        c.emit({ id: m.id, sessionId: m.sessionId, result: {} });
+      }
+      return c.messages.some((m) => m.id === 10);
+    });
+    const f1Moves = received.filter((m) => m.sessionId === "F1" && m.method === "Input.dispatchMouseEvent");
+    expect(f1Moves.length).toBeGreaterThanOrEqual(2);
+    // First step starts near (200, 60) rather than viewport edge.
+    expect(Math.hypot(f1Moves[0]!.params.x - 200, f1Moves[0]!.params.y - 60)).toBeLessThan(120);
+    expect(await stat("oopif.pointer.synced")).toBe(synced0 + 1);
+
+    // 3. Move back in parent page P1 to (600, 240): should start near synced-back (100+50, 200+40) = (150, 240).
+    const beforeP1 = received.length;
+    c.send({ id: 11, method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 600, y: 240 }, sessionId: "P1" });
+    await until(() => {
+      for (const m of received) {
+        if (m.id < 1_000_000_000 || seenIds.has(m.id)) continue;
+        seenIds.add(m.id);
+        c.emit({ id: m.id, sessionId: m.sessionId, result: {} });
+      }
+      return c.messages.some((m) => m.id === 11);
+    });
+    const p1Moves = received.slice(beforeP1).filter((m) => m.sessionId === "P1" && m.method === "Input.dispatchMouseEvent");
+    expect(p1Moves.length).toBeGreaterThanOrEqual(2);
+    expect(Math.hypot(p1Moves[0]!.params.x - 150, p1Moves[0]!.params.y - 240)).toBeLessThan(120);
+    await c.close();
+  });
+});
+
+describe("isolated world execution for agent-browser DOM/read calls (D6)", () => {
+  const TAB = "44444444444444444444444444444444";
+
+  const attachPage = async () => {
+    const c = await connect("/devtools/browser/abc");
+    c.emit({ method: "Target.attachedToTarget", params: { sessionId: "S1", targetInfo: { targetId: TAB, type: "page" } } });
+    await until(() => c.messages.length === 1);
+    return c;
+  };
+
+  test("creates and caches one isolated world per session, invalidates on top-frame navigation, and leaves user eval in main world", async () => {
+    const c = await attachPage();
+    const created0 = await stat("isolated.world.created");
+    const resolve0 = await stat("isolated.resolveNode");
+    const eval0 = await stat("isolated.evaluate");
+
+    // 1. DOM.resolveNode triggers lazy Page.getFrameTree + Page.createIsolatedWorld.
+    c.send({ id: 1, method: "DOM.resolveNode", params: { backendNodeId: 42 }, sessionId: "S1" });
+    await until(() => received.some((m) => m.method === "Page.getFrameTree"));
+    const tree1 = received.find((m) => m.method === "Page.getFrameTree");
+    c.emit({ id: tree1.id, sessionId: "S1", result: { frameTree: { frame: { id: "FRAME_1" } } } });
+
+    await until(() => received.some((m) => m.method === "Page.createIsolatedWorld"));
+    const iso1 = received.find((m) => m.method === "Page.createIsolatedWorld");
+    expect(iso1.params).toEqual({ frameId: "FRAME_1", worldName: "" });
+    c.emit({ id: iso1.id, sessionId: "S1", result: { executionContextId: 7 } });
+
+    await until(() => received.some((m) => m.method === "DOM.resolveNode"));
+    const res1 = received.find((m) => m.method === "DOM.resolveNode");
+    expect(res1.params).toEqual({ backendNodeId: 42, executionContextId: 7 });
+    c.emit({ id: res1.id, sessionId: "S1", result: { object: { objectId: "iso.7.1" } } });
+    await until(() => c.messages.some((m) => m.id === 1));
+    expect(c.messages.find((m) => m.id === 1).result).toEqual({ object: { objectId: "iso.7.1" } });
+
+    // 2. Recognized Runtime.evaluate reuses cached executionContextId 7 without recreating.
+    c.send({ id: 2, method: "Runtime.evaluate", params: { expression: 'document.querySelector("#btn")', returnByValue: false }, sessionId: "S1" });
+    await until(() => received.some((m) => m.method === "Runtime.evaluate" && m.params?.contextId === 7));
+    const ev1 = received.find((m) => m.method === "Runtime.evaluate" && m.params?.contextId === 7);
+    c.emit({ id: ev1.id, sessionId: "S1", result: { result: { objectId: "iso.7.2" } } });
+    await until(() => c.messages.some((m) => m.id === 2));
+    expect(await stat("isolated.world.created")).toBe(created0 + 1);
+    expect(await stat("isolated.resolveNode")).toBe(resolve0 + 1);
+    expect(await stat("isolated.evaluate")).toBe(eval0 + 1);
+
+    // 3. Subframe Page.frameNavigated does NOT invalidate top-frame isolated world.
+    c.emit({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: { id: "SUB_1", parentId: "FRAME_1" } } });
+    c.send({ id: 3, method: "Runtime.evaluate", params: { expression: "location.href", returnByValue: true }, sessionId: "S1" });
+    await until(() => received.some((m) => m.method === "Runtime.evaluate" && m.params?.expression === "location.href"));
+    const ev2 = received.find((m) => m.method === "Runtime.evaluate" && m.params?.expression === "location.href");
+    expect(ev2.params.contextId).toBe(7);
+    c.emit({ id: ev2.id, sessionId: "S1", result: { result: { value: "https://example.com/" } } });
+    await until(() => c.messages.some((m) => m.id === 3));
+
+    // 4. Top-frame Page.frameNavigated invalidates cache -> next call creates a fresh isolated world.
+    c.emit({ sessionId: "S1", method: "Page.frameNavigated", params: { frame: { id: "FRAME_1" } } });
+    const treesBefore = received.filter((m) => m.method === "Page.getFrameTree").length;
+    c.send({ id: 4, method: "Runtime.evaluate", params: { expression: "document.title", returnByValue: true }, sessionId: "S1" });
+    await until(() => received.filter((m) => m.method === "Page.getFrameTree").length === treesBefore + 1);
+    const tree2 = received.filter((m) => m.method === "Page.getFrameTree").at(-1);
+    c.emit({ id: tree2.id, sessionId: "S1", result: { frameTree: { frame: { id: "FRAME_1" } } } });
+    await until(() => received.filter((m) => m.method === "Page.createIsolatedWorld").length === 2);
+    const iso2 = received.filter((m) => m.method === "Page.createIsolatedWorld").at(-1);
+    c.emit({ id: iso2.id, sessionId: "S1", result: { executionContextId: 9 } });
+    await until(() => received.some((m) => m.method === "Runtime.evaluate" && m.params?.contextId === 9));
+    const ev3 = received.find((m) => m.method === "Runtime.evaluate" && m.params?.contextId === 9);
+    c.emit({ id: ev3.id, sessionId: "S1", result: { result: { value: "New Title" } } });
+    await until(() => c.messages.some((m) => m.id === 4));
+    expect(c.messages.find((m) => m.id === 4).result).toEqual({ result: { value: "New Title" } });
+
+    // 5. Arbitrary user eval passes straight through to main world without contextId.
+    const beforeUser = received.length;
+    c.send({ id: 5, method: "Runtime.evaluate", params: { expression: "window.__customAppState", returnByValue: true }, sessionId: "S1" });
+    await until(() => received.length === beforeUser + 1);
+    expect(received.at(-1)).toEqual({ id: 5, method: "Runtime.evaluate", params: { expression: "window.__customAppState", returnByValue: true }, sessionId: "S1" });
+    await c.close();
+  });
+
+  test("retries once on stale context error and falls back to main world if isolation fails", async () => {
+    const c = await attachPage();
+    const fallback0 = await stat("isolated.fallback");
+
+    c.send({ id: 10, method: "DOM.resolveNode", params: { backendNodeId: 99 }, sessionId: "S1" });
+    await until(() => received.some((m) => m.method === "Page.getFrameTree"));
+    c.emit({ id: received.at(-1).id, sessionId: "S1", result: { frameTree: { frame: { id: "F1" } } } });
+    await until(() => received.some((m) => m.method === "Page.createIsolatedWorld"));
+    c.emit({ id: received.at(-1).id, sessionId: "S1", result: { executionContextId: 11 } });
+    await until(() => received.some((m) => m.method === "DOM.resolveNode" && m.params?.executionContextId === 11));
+    // Simulate stale execution context error on first attempt.
+    c.emit({ id: received.at(-1).id, sessionId: "S1", error: { code: -32000, message: "Cannot find context with specified id" } });
+
+    // Retry acquires fresh context 12.
+    await until(() => received.filter((m) => m.method === "Page.getFrameTree").length === 2);
+    c.emit({ id: received.at(-1).id, sessionId: "S1", result: { frameTree: { frame: { id: "F1" } } } });
+    await until(() => received.filter((m) => m.method === "Page.createIsolatedWorld").length === 2);
+    c.emit({ id: received.at(-1).id, sessionId: "S1", result: { executionContextId: 12 } });
+    await until(() => received.some((m) => m.method === "DOM.resolveNode" && m.params?.executionContextId === 12));
+    // Simulate persistent failure -> falls back cleanly to unmodified main-world DOM.resolveNode.
+    c.emit({ id: received.at(-1).id, sessionId: "S1", error: { code: -32000, message: "Node does not belong to context" } });
+
+    await until(() => received.some((m) => m.method === "DOM.resolveNode" && m.params?.executionContextId === undefined));
+    const fb = received.find((m) => m.method === "DOM.resolveNode" && m.params?.executionContextId === undefined);
+    c.emit({ id: fb.id, sessionId: "S1", result: { object: { objectId: "main.1" } } });
+    await until(() => c.messages.some((m) => m.id === 10));
+    expect(c.messages.find((m) => m.id === 10).result).toEqual({ object: { objectId: "main.1" } });
+    expect(await stat("isolated.fallback")).toBe(fallback0 + 1);
+    await c.close();
   });
 });

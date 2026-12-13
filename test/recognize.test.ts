@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CLEAR_SOURCE, FOCUS_FORM_SOURCE, SCROLL_INTO_VIEW_SOURCE, recognize } from "../src/recognize.ts";
+import { CLEAR_SOURCE, FOCUS_FORM_SOURCE, SCROLL_INTO_VIEW_SOURCE, recognize, shouldIsolateEvaluate } from "../src/recognize.ts";
 
 // Verbatim from agent-browser 0.45.0 cli/src/native/interaction.rs.
 const clearCommand = `function() {
@@ -41,5 +41,23 @@ describe("agent-browser 0.45.0 functions", () => {
     expect(recognize("Runtime.evaluate", { expression: "window.scrollBy(0, 300); 1" })).toBeUndefined();
     expect(recognize("Runtime.evaluate", { expression: "window.scrollBy(NaN, inf)" })).toBeUndefined();
     expect(recognize("Runtime.evaluate", { expression: "document.title" })).toBeUndefined();
+  });
+
+  test("shouldIsolateEvaluate matches only agent-browser internal DOM/read evaluations", () => {
+    expect(shouldIsolateEvaluate({ expression: "1", returnByValue: true })).toBe(true);
+    expect(shouldIsolateEvaluate({ expression: "location.href", returnByValue: true, awaitPromise: true })).toBe(true);
+    expect(shouldIsolateEvaluate({ expression: "document.title", returnByValue: true, awaitPromise: true })).toBe(true);
+    expect(shouldIsolateEvaluate({ expression: "(function() { var infos = []; })()", objectGroup: "ab-cursor-scan", returnByValue: false })).toBe(true);
+    expect(shouldIsolateEvaluate({ expression: 'document.querySelector("#btn")', returnByValue: false, awaitPromise: false })).toBe(true);
+    expect(shouldIsolateEvaluate({ expression: 'document.querySelector("input[name=\\"email\\"]")' })).toBe(true);
+
+    // User evals or explicit contexts must stay in the main world / untouched.
+    expect(shouldIsolateEvaluate({ expression: 'document.querySelector("#btn")', returnByValue: true })).toBe(false);
+    expect(shouldIsolateEvaluate({ expression: 'document.querySelector("#btn")', awaitPromise: true })).toBe(false);
+    expect(shouldIsolateEvaluate({ expression: 'document.querySelector("#btn").__reactProps' })).toBe(false);
+    expect(shouldIsolateEvaluate({ expression: "window.__userEval", returnByValue: true })).toBe(false);
+    expect(shouldIsolateEvaluate({ expression: "document.title", contextId: 5 })).toBe(false);
+    expect(shouldIsolateEvaluate({ expression: "location.href", uniqueContextId: "u1" })).toBe(false);
+    expect(shouldIsolateEvaluate(undefined)).toBe(false);
   });
 });

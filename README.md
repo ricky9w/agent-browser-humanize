@@ -288,9 +288,9 @@ On a Chrome it did not start (`--cdp`, `--auto-connect`), agent-browser's `close
 
 A program with a DevTools connection of its own to Chrome (not through the proxy), such as a page that shows a tab to a person and forwards their input, can let the person take over an agent's tab. While the person is in control, it puts a hold on the tab through the [control API](#control-api) and renews it.
 
-- While a tab is held, a client command to a session of that tab that acts on it never reaches Chrome. The proxy answers it with the CDP error `{ code: -32000, message: "The user has taken over this tab. Wait until they hand it back." }`. Actions are every `Input.*` method, `Page.navigate`, `Page.reload`, `Page.navigateToHistoryEntry`, `Page.close` and the [recognized page functions](#recognized-page-functions), and `Target.closeTarget` naming the tab, on any session. agent-browser prints the error (`✗ CDP error (<method>): The user has taken over this tab. ...`) and exits 1.
+- While a tab is held, a client command to a session of that tab — or any out-of-process iframe (OOPIF) attached under it — that acts on it never reaches Chrome. The proxy answers it with the CDP error `{ code: -32000, message: "The user has taken over this tab. Wait until they hand it back." }`. Actions are every `Input.*` method, `Page.navigate`, `Page.reload`, `Page.navigateToHistoryEntry`, `Page.close` and the [recognized page functions](#recognized-page-functions), and `Target.closeTarget` naming the tab, on any session. agent-browser prints the error (`✗ CDP error (<method>): The user has taken over this tab. ...`) and exits 1.
 - Everything else passes through, so the agent can still read the tab (`snapshot`, `get`, `screenshot`) and see when the person is done.
-- Input in progress when the hold starts (a pointer path, typed text, wheel steps) stops. The proxy at once releases the mouse buttons and keys it pressed on the tab and has not released, also those an earlier `mouse down` or `keydown` left pressed. The sequence sends nothing more, and at its next step, within a few hundred milliseconds, the client's command gets the same error. The tab's input state starts afresh, since the person moves the pointer.
+- Input in progress when the hold starts (a pointer path, typed text, wheel steps) stops. The proxy at once releases the mouse buttons and keys it pressed on the tab (and any attached OOPIF sessions) and has not released, also those an earlier `mouse down` or `keydown` left pressed. The sequence sends nothing more, and at its next step, within a few hundred milliseconds, the client's command gets the same error. The tab's input state starts afresh, since the person moves the pointer.
 - A hold ends when it is released or not renewed within its time (`ttl`, 15 s by default), so a program that crashed cannot lock the agent out. Holds are kept in memory: a restart of the proxy ends them.
 - While a tab is held, the proxy retains it with the focus keeper even when no agent-browser client is connected, and releases that hold retention when the hold is released or expires. Releasing an active hold may optionally pass `?x=<x>&y=<y>` to hand back the person's last pointer coordinates (single-use, expiring after 60 s or on the tab's next mouse event) so the agent's next pointer move starts from there instead of jumping to a viewport edge.
 - Counters: `hold.set`, `hold.renewed`, `hold.released`, `hold.expired` (counted when the proxy next looks at the tab or counts the holds), `hold.refused` (commands answered with the error), `hold.interrupted` (commands whose input was cut short). The log has a line when a hold starts or is released, with the number of tabs held.
@@ -305,9 +305,19 @@ Recognition depends on agent-browser's exact function sources, and the agent-bro
 - Each check logs one line: a short one when every signature is found, otherwise a line starting with `WARNING` that names the missing recognizers and what runs agent-browser's own page script again.
 - By default, missing recognizers only log a `WARNING` and unrecognized commands pass through unchanged. Set `AGENT_BROWSER_HUMANIZE_STRICT=1` to fail fast with a CDP `-32000` error on `Input.insertText` when an inspected native agent-browser binary is missing `focusForm` or `clear`.
 
+### Isolated world execution
+
+To avoid leaving anonymous main-world call stacks on DOM prototype hooks (such as `Document.prototype.elementFromPoint`, `Element.prototype.getBoundingClientRect` and `Document.prototype.querySelector`), the proxy lazily creates one unnamed isolated V8 world (`Page.createIsolatedWorld({ frameId, worldName: "" })`, without enabling `Runtime`) per page or iframe session and invalidates it on top-frame `Page.frameNavigated`:
+
+- `DOM.resolveNode` (when no `executionContextId` is specified) receives the session's isolated `executionContextId`, so subsequent `Runtime.callFunctionOn` calls on `@ref` elements (`click` hit-tests, `fill` pre-checks, `get`, `is`, `select`, `check`) run in the isolated world automatically.
+- Exact-recognized internal `agent-browser` `Runtime.evaluate` calls (`1`, `location.href`, `document.title`, `objectGroup: "ab-cursor-scan"`, and non-value `document.querySelector("...")` lookups) receive the session's isolated `contextId`.
+- Arbitrary user `agent-browser eval` expressions stay in the page's main world untouched.
+- If a cached context goes stale, the proxy recreates it once and retries; if isolation is unavailable or rejected by Chrome, it falls back cleanly to the original main-world command.
+- Counters: `isolated.world.created`, `isolated.resolveNode`, `isolated.evaluate`, `isolated.fallback`.
+
 ### What passes through
 
-Every other command and event: navigation, `Target.*` (`Target.activateTarget` too), `Page.*` (`Page.enable` too, except the first of a connection on a tab, see [focus emulation](#focus-emulation-and-the-focus-keeper)), `Emulation.*` (except page-level `Emulation.setFocusEmulationEnabled`), `Network.*`, `DOM.*`, screenshots, `Runtime.evaluate` and `Runtime.callFunctionOn` (including agent-browser's own page script for snapshots, hit tests, `select`, `check`, `get`, `is` and `eval`), `Runtime.runIfWaitingForDebugger`, and the remaining `Input.*` methods (touch, drag, IME), except actions on a [held](#holds) tab.
+Every other command and event: navigation, `Target.*` (`Target.activateTarget` too), `Page.*` (`Page.enable` too, except the first of a connection on a tab, see [focus emulation](#focus-emulation-and-the-focus-keeper)), `Emulation.*` (except page-level `Emulation.setFocusEmulationEnabled`), `Network.*`, `DOM.*` (except `DOM.resolveNode`, which receives the session's isolated `executionContextId`), screenshots, arbitrary `Runtime.evaluate` (`eval`) and `Runtime.callFunctionOn`, `Runtime.runIfWaitingForDebugger`, and the remaining `Input.*` methods (touch, drag, IME), except actions on a [held](#holds) tab or its OOPIFs.
 
 ### Why there is no `browser.provider` plugin
 
@@ -333,14 +343,14 @@ agent-browser can also get its CDP URL from a `browser.provider` plugin. In 0.41
 
 ## Known limits
 
-- agent-browser's own page script stays as it is: snapshots, the hit test before a click, `select`, `check`, `get`, `is` and `eval` still run in the page (main world).
+- User `eval` and any unrecognized `Runtime.evaluate` expressions still run in the page's main world; recognized internal `agent-browser` DOM/read calls and `DOM.resolveNode`-backed element calls run in an isolated world (falling back to the main world if Chrome rejects the isolated context).
 - Recognition is tied to agent-browser 0.45.0's exact function sources. After an upgrade that changes them, `fill` focuses and clears from page script again (and still types), and `scroll` uses `scrollBy`. Such a mismatch shows in `/__humanize/health` and as a `WARNING` in the log. The self-check only finds the sources in the binary; it cannot tell whether agent-browser still calls them the same way.
 - A US keyboard layout is assumed. Characters it has no key for are inserted as text.
 - Select-all follows the `User-Agent` Chrome reports in `/json/version`. A Chrome started with a `--user-agent` that names another platform gets that platform's shortcut.
 - `keyboard inserttext`, meant to insert without key events, looks the same as `fill`'s insert at the CDP level and is typed too when it has at most 120 characters.
 - `type <sel>` into a field that already has text inserts where the click put the caret.
 - The wheel scrolls what is under the pointer. A panel may take a step before the proxy moves the pointer away. Wheel scrolling at the end of an element continues on the page (scroll chaining), where `scrollBy` would stop.
-- The pointer position is kept per CDP session. A page and each of its out-of-process iframes have their own coordinates, so the first move inside such a frame starts from a guessed point.
+- For out-of-process iframes (OOPIFs) attached under a parent page session, the proxy translates pointer coordinates between the parent page and the OOPIF via `DOM.getFrameOwner` + `DOM.getBoxModel` (`oopif.pointer.synced`); if the frame owner cannot be resolved, the first move inside the OOPIF falls back to a guessed start point.
 - Once agent-browser has enabled the DOM domain (it does for snapshots), Chrome reports the path to each hit-tested node with `DOM.setChildNodes` events, which agent-browser ignores.
 - Every emulated tab reports focus, so several tabs report focus at the same time, which a person's browser never does.
 - A tab is emulated while any connected session has `Page` enabled on it, and that is more tabs than the sessions' own: the first existing tab a session enables domains on when it connects (often another session's or a person's), and every tab opened in Chrome while a session is connected, because agent-browser attaches to new tabs and enables `Page` on them without switching to them. Such a tab stays emulated until the last of those sessions has let go of it; one session ending does not take the focus from tabs other sessions still use.
@@ -354,7 +364,7 @@ agent-browser can also get its CDP URL from a `browser.provider` plugin. In 0.41
 - A hold cannot classify page script: `Runtime.evaluate` and `Runtime.callFunctionOn` it does not recognize pass through, so `eval` and agent-browser's own page script (`select`, `check` and others) still run on a held tab. So do the steps agent-browser takes before input, such as scrolling the element into view, until the input itself is refused.
 - `clear-site` clears site storage and cookies in Chrome's default profile, not browser-wide HTTP/TLS caches or server-side rate-limit state.
 - Ephemeral contexts (`X-Humanize-Ephemeral: 1`) are in-memory only (like incognito): cookies and logins are discarded when the context is disposed.
-- A hold covers the sessions of the tab's own target. A session of an out-of-process iframe in the tab is a target of its own, and commands on it are not refused. Chrome's `/json/close/<targetId>` passes through for a held tab too; agent-browser closes tabs with `Target.closeTarget`.
+- A hold covers the tab's own sessions and any OOPIF sessions attached under it on the same connection. Chrome's `/json/close/<targetId>` passes through for a held tab; agent-browser closes tabs with `Target.closeTarget`.
 
 ## Development
 

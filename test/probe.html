@@ -20,6 +20,7 @@
 <p><label for="dis">Disabled</label> <input id="dis" type="text" disabled value="locked"></p>
 <div id="editor" contenteditable="true" style="border:1px solid #999;min-height:28px;width:300px;padding:4px"><br></div>
 <p id="drag-text" style="user-select:text;margin:40px 0">Select this entire sentence by dragging across it</p>
+<div id="oopif-slot"></div>
 <div id="box"><div>Scrollable box</div></div>
 <div id="filler">Long content</div>
 <div id="bottom">Bottom target</div>
@@ -27,12 +28,42 @@
   // Records input events with trust flags, coordinates, pressure, keys and timing, whether a DevTools client's
   // Runtime domain serializes console arguments, whether the page is visible and focused, and how its dialogs
   // closed. Reports to the integration test's server.
-  const R = { tag: new URLSearchParams(location.search).get("tag") || "run", events: [], runtimeHits: 0, runtimeChecks: 0 };
+  const R = {
+    tag: new URLSearchParams(location.search).get("tag") || "run",
+    events: [],
+    runtimeHits: 0,
+    runtimeChecks: 0,
+    mainWorldHits: { elementFromPoint: 0, getBoundingClientRect: 0, querySelector: 0 },
+  };
+  const origEfp = Document.prototype.elementFromPoint;
+  Document.prototype.elementFromPoint = function (...args) {
+    R.mainWorldHits.elementFromPoint++;
+    return origEfp.apply(this, args);
+  };
+  const origGbcr = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function (...args) {
+    R.mainWorldHits.getBoundingClientRect++;
+    return origGbcr.apply(this, args);
+  };
+  const origQs = Document.prototype.querySelector;
+  Document.prototype.querySelector = function (...args) {
+    R.mainWorldHits.querySelector++;
+    return origQs.apply(this, args);
+  };
+  const oopifUrl = new URLSearchParams(location.search).get("oopif");
+  if (oopifUrl) {
+    const f = document.createElement("iframe");
+    f.id = "oopif";
+    f.src = oopifUrl;
+    f.style.cssText = "margin-left:40px;border:2px solid #000;width:300px;height:140px;display:block";
+    document.getElementById("oopif-slot").appendChild(f);
+  }
   const name = (t) => (t && t.id ? `${t.tagName.toLowerCase()}#${t.id}` : t && t.nodeName);
   const types = ["pointermove", "pointerdown", "pointerup", "mousemove", "mousedown", "mouseup", "click", "dblclick", "wheel", "keydown", "keyup", "input"];
   for (const type of types) addEventListener(type, (e) => {
     if (R.events.length < 5000) R.events.push({ type, t: performance.now(), trusted: e.isTrusted, target: name(e.target), x: e.clientX, y: e.clientY,
       screenX: e.screenX, screenY: e.screenY, movementX: e.movementX, movementY: e.movementY,
+      coalesced: type === "pointermove" && typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents().length : undefined,
       pressure: e.pressure, detail: e.detail, deltaY: e.deltaY, key: e.key, code: e.code, keyCode: e.keyCode, location: e.location,
       shift: e.shiftKey, meta: e.metaKey, ctrl: e.ctrlKey, inputType: e.inputType, dataLength: e.data == null ? undefined : e.data.length });
   }, { capture: true, passive: true });
@@ -66,7 +97,7 @@
   document.getElementById("confirm").addEventListener("click", () => { R.dialogs.push(`confirm ${confirm("abh-confirm")}`); });
   const report = () => {
     const $ = (id) => document.getElementById(id);
-    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value, pw: $("pw").value, editor: $("editor").textContent }, selection: String(getSelection() || ""), btn: $("btn").getBoundingClientRect().toJSON(), dragText: $("drag-text").getBoundingClientRect().toJSON(), bottom: $("bottom").getBoundingClientRect().toJSON(), innerHeight });
+    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value, pw: $("pw").value, editor: $("editor").textContent }, selection: String(getSelection() || ""), btn: origGbcr.call($("btn")).toJSON(), dragText: origGbcr.call($("drag-text")).toJSON(), bottom: origGbcr.call($("bottom")).toJSON(), innerHeight });
     fetch("/report", { method: "POST", body: JSON.stringify(R) }).catch(() => {});
   };
   setInterval(report, 300);

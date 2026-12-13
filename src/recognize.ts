@@ -104,6 +104,25 @@ const CLEAR = normalize(CLEAR_SOURCE);
 const SCROLL_ELEMENT = normalize(SCROLL_ELEMENT_SOURCE);
 const SCROLL_INTO_VIEW = normalize(SCROLL_INTO_VIEW_SOURCE);
 
+/** Matches agent-browser's single-argument CSS selector lookup (`document.querySelector("...")`). */
+const QUERY_SELECTOR = /^document\.querySelector\("(?:[^"\\]|\\.)*"\)$/;
+/** Trivial built-in reads agent-browser evaluates on every command that return identical values in an isolated world. */
+const ISOLATED_READS = new Set(["1", "location.href", "document.title"]);
+
+/**
+ * Whether a `Runtime.evaluate` command is one of agent-browser 0.45.0's internal DOM/read calls that should run in
+ * an isolated world rather than the page's main world. Arbitrary user `eval` calls always stay in the main world.
+ */
+export function shouldIsolateEvaluate(params: Record<string, any> | undefined): boolean {
+  if (!params || typeof params.expression !== "string") return false;
+  if (params.contextId !== undefined || params.uniqueContextId !== undefined) return false;
+  const expr = params.expression.trim();
+  if (ISOLATED_READS.has(expr)) return true;
+  if (params.objectGroup === "ab-cursor-scan") return true;
+  if (params.returnByValue !== true && params.awaitPromise !== true && QUERY_SELECTOR.test(expr)) return true;
+  return false;
+}
+
 export function recognize(method: string, params: Record<string, any> | undefined): Recognized | undefined {
   if (!params) return undefined;
   if (method === "Runtime.evaluate") {
