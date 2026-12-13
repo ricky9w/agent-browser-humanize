@@ -44,15 +44,15 @@ async function cli(args: string[], extra?: Record<string, string>) {
 const bind = (session: string, targetId: string) => writeFileSync(join(dir, `${session}.target`), JSON.stringify({ targetId, url: "about:blank", pinned: true }));
 
 describe("serve settings", () => {
-  test("defaults: port 9333, Chrome on 127.0.0.1:9222, 6 chars/s", () => {
-    expect(serveConfig([], {})).toEqual({ port: 9333, upstream: "127.0.0.1:9222", cps: TYPING_CPS });
-    expect([DEFAULT_PORT, DEFAULT_UPSTREAM, TYPING_CPS]).toEqual([9333, "127.0.0.1:9222", 6]);
+  test("defaults: port 9333, Chrome on 127.0.0.1:9222, 4.5 chars/s", () => {
+    expect(serveConfig([], {})).toEqual({ port: 9333, upstream: "127.0.0.1:9222", cps: TYPING_CPS, allowMismatch: false });
+    expect([DEFAULT_PORT, DEFAULT_UPSTREAM, TYPING_CPS]).toEqual([9333, "127.0.0.1:9222", 4.5]);
   });
 
   test("environment variables, empty ones ignored", () => {
-    const env = { AGENT_BROWSER_HUMANIZE_PORT: "9400", AGENT_BROWSER_HUMANIZE_UPSTREAM: "localhost:9223", AGENT_BROWSER_HUMANIZE_CPS: "6.5" };
-    expect(serveConfig([], env)).toEqual({ port: 9400, upstream: "localhost:9223", cps: 6.5 });
-    expect(serveConfig([], { AGENT_BROWSER_HUMANIZE_PORT: "", AGENT_BROWSER_HUMANIZE_UPSTREAM: "", AGENT_BROWSER_HUMANIZE_CPS: "" })).toEqual(serveConfig([], {}));
+    const env = { AGENT_BROWSER_HUMANIZE_PORT: "9400", AGENT_BROWSER_HUMANIZE_UPSTREAM: "localhost:9223", AGENT_BROWSER_HUMANIZE_CPS: "6.5", AGENT_BROWSER_HUMANIZE_ALLOW_MISMATCH: "1" };
+    expect(serveConfig([], env)).toEqual({ port: 9400, upstream: "localhost:9223", cps: 6.5, allowMismatch: true });
+    expect(serveConfig([], { AGENT_BROWSER_HUMANIZE_PORT: "", AGENT_BROWSER_HUMANIZE_UPSTREAM: "", AGENT_BROWSER_HUMANIZE_CPS: "", AGENT_BROWSER_HUMANIZE_ALLOW_MISMATCH: "" })).toEqual(serveConfig([], {}));
   });
 
   test("options win over the environment; port 0 picks a free port", () => {

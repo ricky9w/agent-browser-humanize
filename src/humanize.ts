@@ -1,6 +1,6 @@
 // Turns agent-browser's instant CDP input into human-like input on the same session.
 // Only Input.* and the recognised agent-browser functions come here; everything else bypasses this module.
-import { MAX_TYPED, MOD, TYPING_CPS, TYPING_HOLD, keyEvent, modifierBit, modifierKeys, planTyping, usKey, type Key } from "./keyboard.ts";
+import { MAX_TYPED, MOD, PASSWORD_CPS_FACTOR, TYPING_CPS, TYPING_HOLD, keyEvent, modifierBit, modifierKeys, planTyping, usKey, type Key } from "./keyboard.ts";
 import { CLICK_HOLD, HOVER_DWELL, aimPoint, center, centralArea, contains, intersect, pickPoint, planPath, planWheel, quadRect, type Point, type Rect } from "./motion.ts";
 import { triangular, uniform, type Rand } from "./random.ts";
 import { recognize, type Recognized } from "./recognize.ts";
@@ -32,6 +32,8 @@ const BURST_GAP_MS = 1000;
 const RHYTHM_MS = 1500;
 /** How long an explicit key press is held (ms). */
 const PRESS_HOLD = [55, 125] as const;
+/** Soft duration cap (s) for a single insertText so 100-120 char fills stay well under agent-browser's 30 s timeout. */
+const MAX_TYPING_SECONDS = 22;
 const UNDEFINED_RESULT = { result: { type: "undefined" } };
 const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "password", "tel", "url", "number"]);
 const EDITABLE_AX_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
@@ -47,8 +49,10 @@ export class InputState {
   client?: Point;
   chosen?: Point;
   movedAt = -Infinity;
-  /** The pressed button: when, and how far the proxy shifted the press from the client's point. */
-  press?: { at: number; dx: number; dy: number };
+  /** The pressed button: when, how far the proxy shifted the press from the client's point, and which buttons bitmask is held. */
+  press?: { at: number; dx: number; dy: number; buttons: number };
+  /** Input type of the field most recently focused via focusByClick (e.g. "password"), cleared on unrelated clicks. */
+  fieldType?: string;
   /** The last button release, so a client's multi-click sequence (e.g. Press 1 -> Release 1 -> Press 2) is not duplicated. */
   lastRelease?: { at: number; clickCount: number; point: Point };
   /** When the last click finished, for a natural pause before typing into a newly focused field. */
@@ -123,9 +127,23 @@ export class Humanizer {
     switch (p.type) {
       case "mouseMoved": {
         if (s.press || p.buttons) {
-          const at = this.mapped(s, point);
-          s.pointer = at;
-          return send({ ...p, ...at });
+          const raw = this.mapped(s, point);
+          const at = { x: Math.round(raw.x), y: Math.round(raw.y) };
+          const buttons = Number(p.buttons || s.press?.buttons || 1);
+          const from = s.pointer;
+          const distance = from ? Math.hypot(at.x - from.x, at.y - from.y) : Infinity;
+          if (distance === 0) return {};
+          if (this.clock.now() - s.movedAt < DENSE_MS || distance <= DENSE_PX) {
+            const result = await send({ ...p, ...at, buttons });
+            s.pointer = at;
+            s.movedAt = this.clock.now();
+            count("pointer.drag.passed");
+            return result;
+          }
+          await this.path(cdp, s, at, { modifiers: p.modifiers, buttons, overshoot: false });
+          s.movedAt = this.clock.now();
+          count("pointer.drag.humanized");
+          return {};
         }
         if (this.stillAt(s, point)) {
           count("pointer.stay");
@@ -143,6 +161,7 @@ export class Humanizer {
         return {};
       }
       case "mousePressed": {
+        s.fieldType = undefined;
         const at = this.stillAt(s, point) ?? (await this.moveTo(cdp, s, point, p.modifiers));
         const force = p.force ?? 0.5;
         const clicks = p.clickCount ?? 1;
@@ -164,12 +183,13 @@ export class Humanizer {
         }
         const pressedAt = this.clock.now();
         const result = await send({ ...p, ...at, force });
-        s.press = { at: pressedAt, dx: at.x - point.x, dy: at.y - point.y };
+        s.press = { at: pressedAt, dx: at.x - point.x, dy: at.y - point.y, buttons: Number(p.buttons ?? 1) };
         count("pointer.press");
         return result;
       }
       case "mouseReleased": {
-        const at = this.mapped(s, point);
+        const raw = this.mapped(s, point);
+        const at = { x: Math.round(raw.x), y: Math.round(raw.y) };
         if (s.press) await this.sleepUntil(s.press.at + this.clickHold());
         s.press = undefined;
         const now = this.clock.now();
@@ -201,7 +221,7 @@ export class Humanizer {
   /** Moves along a human path to a point in the element under `target`; returns where the pointer ended up. */
   private async moveTo(cdp: Cdp, s: InputState, target: Point, modifiers?: number): Promise<Point> {
     const chosen = await this.aim(cdp, target);
-    await this.path(cdp, s, chosen, modifiers);
+    await this.path(cdp, s, chosen, modifiers ? { modifiers } : undefined);
     s.client = target;
     s.chosen = chosen;
     s.movedAt = this.clock.now();
@@ -255,12 +275,18 @@ export class Humanizer {
     return l && { left: 0, top: 0, right: l.width, bottom: l.height };
   }
 
-  private async path(cdp: Cdp, s: InputState, to: Point, modifiers?: number) {
+  private async path(cdp: Cdp, s: InputState, to: Point, extra?: { modifiers?: number; buttons?: number; overshoot?: boolean }) {
     const from = s.pointer ?? (await this.startPoint(cdp, to));
     const start = this.clock.now();
-    for (const step of planPath(from, to, this.clock.random)) {
+    for (const step of planPath(from, to, this.clock.random, { overshoot: extra?.overshoot })) {
       await this.sleepUntil(start + step.at);
-      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: step.x, y: step.y, ...(modifiers ? { modifiers } : {}) });
+      await cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: step.x,
+        y: step.y,
+        ...(extra?.buttons ? { buttons: extra.buttons } : {}),
+        ...(extra?.modifiers ? { modifiers: extra.modifiers } : {}),
+      });
       s.pointer = { x: step.x, y: step.y };
     }
   }
@@ -349,7 +375,17 @@ export class Humanizer {
       s.keys.delete(id);
       if (held) {
         await this.sleepUntil(held.at + uniform(this.clock.random, PRESS_HOLD[0], PRESS_HOLD[1]));
-        if (!bit) event.modifiers = held.modifiers;
+      }
+      if (!bit) {
+        const metaHeld = Boolean((s.heldMods | (held?.auto ?? 0) | Number(p.modifiers ?? 0)) & MOD.Meta);
+        // macOS does not deliver keyup for non-modifier keys while Command (Meta) is held.
+        if (metaHeld && (await this.macOS())) {
+          s.lastKeyUpAt = this.clock.now();
+          if (held?.auto) await this.releaseModifiers(cdp, held.auto, s.heldMods);
+          count("key.metaUp.skipped");
+          return {};
+        }
+        event.modifiers = held ? s.heldMods | held.auto : Number(event.modifiers ?? 0);
       }
       if (bit && this.clock.now() - s.lastKeyUpAt < 15) {
         await this.clock.sleep(uniform(this.clock.random, 15, 40));
@@ -395,7 +431,9 @@ export class Humanizer {
         await this.sleepUntil(s.lastClickUpAt + uniform(this.clock.random, 120, 280));
       }
       const base = rhythm ? s.typedAt : this.clock.now();
-      for (const step of planTyping(text, this.clock.random, this.cps, rhythm ? s.prevChar : undefined)) {
+      const baseCps = s.fieldType === "password" ? this.cps * PASSWORD_CPS_FACTOR : this.cps;
+      const effectiveCps = Math.max(baseCps, length / MAX_TYPING_SECONDS);
+      for (const step of planTyping(text, this.clock.random, effectiveCps, rhythm ? s.prevChar : undefined)) {
         await this.sleepUntil(base + step.at);
         if ("insertText" in step) {
           await cdp.send("Input.insertText", { text: step.insertText });
@@ -440,10 +478,20 @@ export class Humanizer {
     }
   }
 
-  /** Focuses a text field the way a person does: by clicking into it. */
+  /** Checks via CDP Accessibility tree whether `objectId` currently has focus; undefined when AXTree is unavailable/ignored. */
+  private async isFocused(cdp: Cdp, objectId: string): Promise<boolean | undefined> {
+    const ax = await cdp.send("Accessibility.getPartialAXTree", { objectId, fetchRelatives: false }).catch(() => undefined);
+    const axNode = ax?.nodes?.[0];
+    if (!axNode || axNode.ignored) return undefined;
+    return axProp(axNode, "focused") === true;
+  }
+
+  /** Focuses a text field the way a person does: by clicking into it, then verifying focus landed. */
   private async focusByClick(cdp: Cdp, s: InputState, objectId: string, form = false): Promise<object | undefined> {
     const { node } = await cdp.send("DOM.describeNode", { objectId });
     if (!isTextField(node)) return undefined;
+    const attrs = nodeAttrs(node);
+    if (attrs.has("disabled")) return undefined;
     const backendNodeId = node.backendNodeId;
     let at = await this.aimAtElement(cdp, backendNodeId);
     if (!at) {
@@ -460,41 +508,55 @@ export class Humanizer {
     s.movedAt = this.clock.now();
     await this.clock.sleep(this.hoverDwell());
     await this.click(cdp, s, at);
-    // The click normally focused it; this keeps the original call's effect when it did not (a no-op otherwise).
-    await cdp.send("DOM.focus", { backendNodeId }).catch(() => undefined);
+    let focused = await this.isFocused(cdp, objectId);
+    if (focused !== true) {
+      const domFocused = await cdp.send("DOM.focus", { backendNodeId }).then(() => true, () => false);
+      if (!domFocused) return undefined;
+      focused = await this.isFocused(cdp, objectId);
+      if (focused === false) return undefined;
+    }
+    const tag = String(node.nodeName ?? "").toLowerCase();
+    const type = tag === "input" ? (attrs.get("type") ?? "text").toLowerCase() : "";
+    s.fieldType = type;
     count("fill.focus.click");
     if (!form) return UNDEFINED_RESULT;
-    const tag = String(node.nodeName ?? "").toLowerCase();
-    const type = tag === "input" ? (nodeAttrs(node).get("type") ?? "text").toLowerCase() : "";
     return { result: { type: "object", value: { landed: true, tag, type } } };
   }
 
   /**
    * Empties the focused field with select-all and Backspace when it holds text. Skips the shortcut when the
    * accessibility tree confirms the field is already empty, and falls back to agent-browser's clear_control
-   * when a non-editor field is read-only so its refusal still runs. Never logs or retains the field's value.
+   * when a non-editor field is read-only or when focus on the target element cannot be confirmed. Never logs or
+   * retains the field's value.
    */
   private async clearField(cdp: Cdp, s: InputState, objectId: string): Promise<object | undefined> {
     const ax = await cdp.send("Accessibility.getPartialAXTree", { objectId, fetchRelatives: false }).catch(() => undefined);
     const axNode = ax?.nodes?.[0];
-    if (axNode && !axNode.ignored) {
-      const editable = axProp(axNode, "editable");
-      if (axProp(axNode, "readonly") === true && editable !== "richtext") return undefined;
-      if (editable !== undefined || EDITABLE_AX_ROLES.has(axNode.role?.value)) {
-        const val = axNode.value?.value;
-        if (val === undefined || val === null || String(val).length === 0) {
-          count("fill.clear.empty");
-          return UNDEFINED_RESULT;
-        }
+    if (!axNode || axNode.ignored) return undefined;
+    const editable = axProp(axNode, "editable");
+    if (axProp(axNode, "readonly") === true && editable !== "richtext") return undefined;
+    if (editable !== undefined || EDITABLE_AX_ROLES.has(axNode.role?.value)) {
+      const val = axNode.value?.value;
+      const text = val === undefined || val === null ? "" : String(val);
+      if (text.length === 0 || (editable === "richtext" && (text === "\n" || text === "\r\n"))) {
+        count("fill.clear.empty");
+        return UNDEFINED_RESULT;
       }
     }
+    if (axProp(axNode, "focused") !== true) return undefined;
     const r = this.clock.random, mac = await this.macOS();
     const modifier = usKey(mac ? "Meta" : "Control")!, bit = mac ? MOD.Meta : MOD.Control;
     await this.clock.sleep(uniform(r, 150, 300));
     await cdp.send("Input.dispatchKeyEvent", keyEvent("down", modifier, bit));
     await this.clock.sleep(uniform(r, 40, 80));
-    await this.tap(cdp, usKey("a")!, bit, mac ? ["selectAll"] : undefined);
-    await this.clock.sleep(uniform(r, 20, 50));
+    if (mac) {
+      // macOS suppresses keyup for non-modifier keys while Command (Meta) is held.
+      await cdp.send("Input.dispatchKeyEvent", keyEvent("down", usKey("a")!, bit, ["selectAll"]));
+      await this.clock.sleep(triangular(r, TYPING_HOLD[0], TYPING_HOLD[1], 72));
+    } else {
+      await this.tap(cdp, usKey("a")!, bit);
+      await this.clock.sleep(uniform(r, 20, 50));
+    }
     await cdp.send("Input.dispatchKeyEvent", keyEvent("up", modifier, 0));
     await this.clock.sleep(uniform(r, 90, 200));
     s.typedAt = await this.tap(cdp, usKey("Backspace")!);
@@ -503,30 +565,43 @@ export class Humanizer {
     return UNDEFINED_RESULT;
   }
 
-  /** Scrolls an element into the viewport's centre using wheel steps; falls back for nested scroll containers. */
+  /** Scrolls an element into a natural position in the viewport using wheel steps; falls back for nested scroll containers. */
   private async scrollIntoView(cdp: Cdp, s: InputState, objectId: string): Promise<object | undefined> {
     const { node } = await cdp.send("DOM.describeNode", { objectId });
     const [rect, vp] = [await this.elementRect(cdp, node.backendNodeId, true), await this.layout(cdp)];
     if (!rect || !vp) return undefined;
     const inView = (r: Rect) => r.left >= 0 && r.right <= vp.width && r.top >= 0 && r.bottom <= vp.height;
-    const c = center(rect);
-    const maxX = Math.max(vp.contentWidth - vp.width, 0), maxY = Math.max(vp.contentHeight - vp.height, 0);
-    const targetX = Math.min(Math.max(vp.x + Math.round(c.x - vp.width / 2), 0), maxX);
-    const targetY = Math.min(Math.max(vp.y + Math.round(c.y - vp.height / 2), 0), maxY);
-    const dx = Math.round(targetX - vp.x), dy = Math.round(targetY - vp.y);
-    if (dx === 0 && dy === 0) {
-      if (!inView(rect)) return undefined;
+    if (inView(rect)) {
       count("scroll.intoView");
       return UNDEFINED_RESULT;
     }
-    if (!(await this.scrollWindow(cdp, s, dx, dy))) return undefined;
+    const c = center(rect);
+    const maxX = Math.max(vp.contentWidth - vp.width, 0), maxY = Math.max(vp.contentHeight - vp.height, 0);
+    const padY = Math.min(24, Math.floor(vp.height / 8));
+    const halfH = (rect.bottom - rect.top) / 2;
+    const loY = Math.min(vp.height / 2, padY + halfH);
+    const hiY = Math.max(vp.height / 2, vp.height - padY - halfH);
+    const desiredY = Math.min(hiY, Math.max(loY, uniform(this.clock.random, 0.3, 0.68) * vp.height));
+    let targetX = vp.x;
+    if (rect.left < 0 || rect.right > vp.width) {
+      const padX = Math.min(24, Math.floor(vp.width / 8));
+      const halfW = (rect.right - rect.left) / 2;
+      const loX = Math.min(vp.width / 2, padX + halfW);
+      const hiX = Math.max(vp.width / 2, vp.width - padX - halfW);
+      const desiredX = Math.min(hiX, Math.max(loX, uniform(this.clock.random, 0.35, 0.65) * vp.width));
+      targetX = Math.min(Math.max(vp.x + Math.round(c.x - desiredX), 0), maxX);
+    }
+    const targetY = Math.min(Math.max(vp.y + Math.round(c.y - desiredY), 0), maxY);
+    const dx = Math.round(targetX - vp.x), dy = Math.round(targetY - vp.y);
+    if (dx === 0 && dy === 0) return undefined;
+    if (!(await this.scrollWindow(cdp, s, dx, dy, false))) return undefined;
     const afterRect = await this.elementRect(cdp, node.backendNodeId, true);
     if (afterRect && !inView(afterRect)) return undefined;
     count("scroll.intoView");
     return UNDEFINED_RESULT;
   }
 
-  private async scrollWindow(cdp: Cdp, s: InputState, dx: number, dy: number): Promise<boolean> {
+  private async scrollWindow(cdp: Cdp, s: InputState, dx: number, dy: number, exact = true): Promise<boolean> {
     const start = await this.layout(cdp);
     if (!start) return false;
     const view: Rect = { left: 0, top: 0, right: start.width, bottom: start.height };
@@ -564,11 +639,18 @@ export class Humanizer {
       moved = true;
     }
     await this.settle();
-    // Whatever the wheel did not scroll, window.scrollBy does, as the original call would have.
-    const end = (await this.layout(cdp)) ?? start;
-    if (off(end, target) >= 1) {
-      count("scroll.window.rest");
-      await cdp.send("Runtime.evaluate", { expression: `window.scrollBy(${target.x - end.x}, ${target.y - end.y})`, returnByValue: true });
+    if (exact) {
+      let end = (await this.layout(cdp)) ?? start;
+      if (off(end, target) >= 1 && off(end, start) >= 1 && off(end, target) <= 120) {
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: at.x, y: at.y, deltaX: target.x - end.x, deltaY: target.y - end.y });
+        await this.settle();
+        end = (await this.layout(cdp)) ?? end;
+      }
+      // Whatever the wheel still did not scroll, window.scrollBy does, as the original call would have.
+      if (off(end, target) >= 1) {
+        count("scroll.window.rest");
+        await cdp.send("Runtime.evaluate", { expression: `window.scrollBy(${target.x - end.x}, ${target.y - end.y})`, returnByValue: true });
+      }
     }
     count(relocated ? "scroll.window.relocated" : "scroll.window");
     return true;

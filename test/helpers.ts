@@ -33,6 +33,9 @@ export interface Element {
   attributes?: string[];
   value?: string;
   readonly?: boolean;
+  disabled?: boolean;
+  focused?: boolean;
+  focusable?: boolean;
   contentEditable?: boolean;
 }
 
@@ -50,6 +53,7 @@ export function fakePage(
 ) {
   const sent: Sent[] = [];
   const scroll = { x: 0, y: 0 };
+  let focusedId: number | undefined = elements.find((e) => e.focused)?.id;
   const viewRect = (r: Rect): Rect => ({ left: r.left - scroll.x, top: r.top - scroll.y, right: r.right - scroll.x, bottom: r.bottom - scroll.y });
   const quad = (r: Rect) => [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom];
   const cdp: Cdp = {
@@ -75,9 +79,15 @@ export function fakePage(
           const e = elements.find((e) => `obj-${e.id}` === p.objectId || e.id === p.backendNodeId)!;
           return { node: { backendNodeId: e.id, nodeName: e.nodeName ?? "DIV", attributes: e.attributes ?? [] } };
         }
+        case "DOM.focus": {
+          const e = elements.find((e) => `obj-${e.id}` === p.objectId || e.id === p.backendNodeId);
+          if (!e || e.disabled || e.focusable === false) throw new Error("Element is not focusable");
+          focusedId = e.id;
+          return {};
+        }
         case "Accessibility.getPartialAXTree": {
           const e = elements.find((e) => `obj-${e.id}` === p.objectId || e.id === p.backendNodeId);
-          if (!e || (e.value === undefined && e.readonly === undefined && e.contentEditable === undefined)) return {};
+          if (!e || (e.value === undefined && e.readonly === undefined && e.contentEditable === undefined && e.disabled === undefined && e.focusable === undefined && e.focused === undefined)) return {};
           const editable = e.contentEditable ? "richtext" : "plaintext";
           return {
             nodes: [
@@ -87,6 +97,8 @@ export function fakePage(
                 properties: [
                   { name: "editable", value: { type: "token", value: editable } },
                   { name: "readonly", value: { type: "boolean", value: !!e.readonly } },
+                  { name: "disabled", value: { type: "boolean", value: !!e.disabled } },
+                  { name: "focused", value: { type: "boolean", value: focusedId === e.id } },
                 ],
               },
             ],
@@ -97,16 +109,26 @@ export function fakePage(
             cssLayoutViewport: { pageX: scroll.x, pageY: scroll.y, clientWidth: width, clientHeight: height },
             cssContentSize: { x: 0, y: 0, width, height: contentHeight },
           };
-        case "Input.dispatchMouseEvent":
+        case "Input.dispatchMouseEvent": {
+          if (p.type === "mousePressed") {
+            const hit = elements.findLast((e) => {
+              const r = viewRect(e.rect);
+              return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
+            });
+            if (hit && !hit.disabled && hit.focusable !== false && (hit.nodeName === "INPUT" || hit.nodeName === "TEXTAREA" || hit.contentEditable)) {
+              focusedId = hit.id;
+            }
+          }
           const overPanel = panel && p.x >= panel.left && p.x <= panel.right && p.y >= panel.top && p.y <= panel.bottom;
           if (p.type === "mouseWheel" && wheelScrollsPage && !overPanel) scroll.y = Math.min(Math.max(scroll.y + p.deltaY, 0), contentHeight - height);
           return {};
+        }
         default:
           return {};
       }
     },
   };
-  return { cdp, sent, scroll };
+  return { cdp, sent, scroll, get focusedId() { return focusedId; }, set focusedId(id: number | undefined) { focusedId = id; } };
 }
 
 export const ofType = (sent: Sent[], method: string, type?: string) =>

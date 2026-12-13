@@ -1,4 +1,7 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { AgentBrowserMonitor } from "../src/agent-browser-check.ts";
 import { FocusKeeper } from "../src/focus.ts";
@@ -632,6 +635,24 @@ describe("focus keeper", () => {
     expect(keeper.status()).toEqual({ inUse: 0, emulated: 0 });
     expect(await stat("focus.keeper.ended")).toBe(ended + 1);
   });
+
+  test("client Emulation.setFocusEmulationEnabled is answered locally, never reaches Chrome, and retains the keeper", async () => {
+    const c = await connect();
+    await announce(c, "S1", "T1");
+    c.send({ id: 1, method: "Emulation.setFocusEmulationEnabled", params: { enabled: true }, sessionId: "S1" });
+    await until(() => c.messages.length === 2);
+    expect(c.messages[1]).toEqual({ id: 1, result: {}, sessionId: "S1" });
+    await c.settled();
+    expect(received.some((m) => m.method === "Emulation.setFocusEmulationEnabled")).toBe(false);
+    expect(keeperDid()).toEqual(["attach T1", "emulate T1"]);
+    c.send({ id: 2, method: "Emulation.setFocusEmulationEnabled", params: { enabled: false }, sessionId: "S1" });
+    await until(() => c.messages.length === 3);
+    expect(c.messages[2]).toEqual({ id: 2, result: {}, sessionId: "S1" });
+    expect(received.some((m) => m.method === "Emulation.setFocusEmulationEnabled")).toBe(false);
+    await c.close();
+    await until(() => keeperReceived.length === 3);
+    expect(keeperDid()[2]).toBe("detach T1");
+  });
 });
 
 describe("holds", () => {
@@ -811,5 +832,86 @@ describe("holds", () => {
     await fetch(`${base}/__humanize/lease/pa-held`, { method: "DELETE" });
     await until(() => tabsClosed.includes(TAB));
     targets.pop();
+  });
+
+  test("hold retains focus keeper while held and releases it on DELETE and on expiry", async () => {
+    expect((await hold(TAB, "5")).status).toBe(200);
+    await keeper.settled();
+    expect(keeperDid()).toEqual([`attach ${TAB}`, `emulate ${TAB}`]);
+    expect(keeper.status()).toEqual({ inUse: 1, emulated: 1 });
+    expect((await unhold(TAB)).status).toBe(200);
+    await keeper.settled();
+    expect(keeperDid()[2]).toBe(`detach ${TAB}`);
+    expect(keeper.status()).toEqual({ inUse: 0, emulated: 0 });
+
+    keeperReceived.length = 0;
+    expect((await hold(TAB, "5")).status).toBe(200);
+    await keeper.settled();
+    expect(keeper.status()).toEqual({ inUse: 1, emulated: 1 });
+    now += 5000;
+    holds.prune();
+    await keeper.settled();
+    expect(keeper.status()).toEqual({ inUse: 0, emulated: 0 });
+  });
+
+  test("DELETE /__humanize/hold/<id>?x=&y= validates coordinates and seeds the next pointer path start", async () => {
+    expect((await fetch(`${holdUrl(TAB)}?x=100`, { method: "DELETE" })).status).toBe(400);
+    expect((await fetch(`${holdUrl(TAB)}?x=-1&y=50`, { method: "DELETE" })).status).toBe(400);
+    expect((await hold(TAB)).status).toBe(200);
+    const res = await fetch(`${holdUrl(TAB)}?x=420&y=310`, { method: "DELETE" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, targetId: TAB, pointer: { x: 420, y: 310 } });
+
+    const c = await client();
+    c.send({ id: 1, method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 900, y: 310 }, sessionId: "S1" });
+    await answerUntil(c, () => c.messages.length === 3);
+    const moves = received.filter((m) => m.method === "Input.dispatchMouseEvent" && m.params?.type === "mouseMoved");
+    expect(moves.length).toBeGreaterThan(2);
+    // First step starts close to the handed-back (420, 310), not near a viewport edge.
+    expect(Math.hypot(moves[0].params.x - 420, moves[0].params.y - 310)).toBeLessThan(80);
+    await c.close();
+  });
+});
+
+describe("version mismatch fail-fast", () => {
+  test("refuses unrecognized Runtime.callFunctionOn and Input.insertText when recognizers are missing, unless allowMismatch is set", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "abh-mismatch-"));
+    const fakeBin = join(dir, "agent-browser");
+    writeFileSync(fakeBin, `#!/bin/sh\necho "agent-browser 0.99.0"\n# ${FOCUS_SOURCE}\n`, { mode: 0o755 });
+    const monitor = new AgentBrowserMonitor(() => {}, { AGENT_BROWSER_HUMANIZE_AGENT_BROWSER: fakeBin });
+    await monitor.status();
+    const strict = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser: monitor, keeper: new FocusKeeper(upstream) });
+    const lenient = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser: monitor, allowMismatch: true, keeper: new FocusKeeper(upstream) });
+    try {
+      const connectTo = async (p: number) => {
+        const msgs: any[] = [];
+        const before = sockets.length;
+        const ws = new WebSocket(`ws://127.0.0.1:${p}/devtools/browser/abc`);
+        ws.onmessage = (e) => msgs.push(JSON.parse(String(e.data)));
+        await new Promise((r) => (ws.onopen = r));
+        await until(() => sockets.length > before);
+        return { ws, msgs, send: (m: object) => ws.send(JSON.stringify(m)), close: () => ws.close() };
+      };
+      const s = await connectTo(strict.server.port!);
+      s.send({ id: 1, method: "Runtime.callFunctionOn", params: { functionDeclaration: "function() { /* new 0.99 focus */ }", objectId: "o1" }, sessionId: "S1" });
+      s.send({ id: 2, method: "Input.insertText", params: { text: "hello" }, sessionId: "S1" });
+      await until(() => s.msgs.length === 2);
+      expect(s.msgs[0].error?.code).toBe(-32000);
+      expect(s.msgs[0].error?.message).toContain("incompatible agent-browser 0.99.0");
+      expect(s.msgs[0].error?.message).toContain("focusForm");
+      expect(s.msgs[1].error?.code).toBe(-32000);
+      expect(received).toHaveLength(0);
+      s.close();
+
+      const l = await connectTo(lenient.server.port!);
+      l.send({ id: 1, method: "Runtime.callFunctionOn", params: { functionDeclaration: "function() { /* new 0.99 focus */ }", objectId: "o1" }, sessionId: "S1" });
+      await until(() => received.length === 1);
+      expect(received[0].method).toBe("Runtime.callFunctionOn");
+      l.close();
+    } finally {
+      strict.server.stop(true);
+      lenient.server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

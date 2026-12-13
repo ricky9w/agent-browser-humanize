@@ -2,7 +2,9 @@
 import { gaussian, triangular, uniform, type Rand } from "./random.ts";
 
 /** Average typing speed in characters per second (an everyday desktop typist). AGENT_BROWSER_HUMANIZE_CPS overrides it. */
-export const TYPING_CPS = 6;
+export const TYPING_CPS = 4.5;
+/** Typing speed multiplier for password inputs, which people type more carefully. */
+export const PASSWORD_CPS_FACTOR = 0.78;
 /** Longest text that is typed key by key; longer text is inserted in one go. */
 export const MAX_TYPED = 120;
 /** How long a typed key is held (ms), unless it rolls over into the next key. */

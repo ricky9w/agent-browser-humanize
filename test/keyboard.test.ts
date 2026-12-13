@@ -94,9 +94,8 @@ describe("typing plan", () => {
       speeds.push((downs.length - 1) / ((downs.at(-1)!.at - downs[0]!.at) / 1000));
     }
     const mean = speeds.reduce((a, b) => a + b, 0) / speeds.length;
-    expect(mean).toBeGreaterThanOrEqual(5.2);
-    expect(mean).toBeLessThanOrEqual(6.8);
-    expect(Math.abs(mean - TYPING_CPS)).toBeLessThan(0.6);
+    expect(mean).toBeGreaterThanOrEqual(TYPING_CPS - 0.6);
+    expect(mean).toBeLessThanOrEqual(TYPING_CPS + 0.6);
     expect(rollovers).toBeGreaterThan(20);
   });
 

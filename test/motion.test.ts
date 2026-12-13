@@ -53,6 +53,14 @@ describe("pointer path", () => {
     expect(HOVER_DWELL).toEqual([45, 160]);
   });
 
+  test("overshoot: false suppresses overshoot for drags", () => {
+    for (let seed = 1; seed <= 100; seed++) {
+      const path = planPath({ x: 0, y: 0 }, { x: 500, y: 0 }, seeded(seed), { overshoot: false });
+      expect(path.some((p) => p.x > 501)).toBe(false);
+      expect(path.at(-1)).toMatchObject({ x: 500, y: 0 });
+    }
+  });
+
   test("new randomness each time", () => {
     const a = planPath({ x: 10, y: 10 }, { x: 500, y: 300 }, seeded(1)), b = planPath({ x: 10, y: 10 }, { x: 500, y: 300 }, seeded(2));
     expect(a).not.toEqual(b);
@@ -94,15 +102,21 @@ describe("wheel", () => {
     expect(planWheel(0, 100, seeded(1))).toEqual([{ dx: 0, dy: 100, wait: 0 }]);
   });
 
-  test("large deltas split into 80-120 px steps with 30-90 ms gaps, same total", () => {
+  test("large deltas split into a velocity-enveloped sequence with 20-120 ms gaps and exact total", () => {
+    let peakExceedsEdges = 0;
     for (let seed = 1; seed <= 30; seed++) for (const [dx, dy] of [[0, 300], [0, -650], [400, 120], [0, 1000], [0, 161]] as const) {
       const steps = planWheel(dx, dy, seeded(seed * 1000 + dy));
       expect(steps.reduce((a, s) => a + s.dy, 0)).toBe(dy);
       expect(steps.reduce((a, s) => a + s.dx, 0)).toBe(dx);
       expect(steps[0]!.wait).toBe(0);
-      for (const s of steps.slice(1)) expect(s.wait >= 30 && s.wait <= 90).toBe(true);
-      for (const s of steps) expect(Math.max(Math.abs(s.dx), Math.abs(s.dy))).toBeLessThanOrEqual(121);
-      for (const s of steps) expect(Math.max(Math.abs(s.dx), Math.abs(s.dy))).toBeGreaterThanOrEqual(79);
+      for (const s of steps.slice(1)) expect(s.wait >= 20 && s.wait <= 120).toBe(true);
+      const mags = steps.map((s) => Math.max(Math.abs(s.dx), Math.abs(s.dy)));
+      expect(mags.every((m) => m > 0)).toBe(true);
+      if (steps.length >= 5) {
+        const peak = Math.max(...mags);
+        if (peak > mags[0]! && peak > mags.at(-1)!) peakExceedsEdges++;
+      }
     }
+    expect(peakExceedsEdges).toBeGreaterThan(20);
   });
 });
