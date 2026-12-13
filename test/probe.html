@@ -18,6 +18,7 @@
 <p><label for="bio">Bio</label><br><textarea id="bio" rows="3" cols="40"></textarea></p>
 <div id="box"><div>Scrollable box</div></div>
 <div id="filler">Long content</div>
+<div id="bottom">Bottom target</div>
 <script>
   // Records input events with trust flags, coordinates, pressure, keys and timing, whether a DevTools client's
   // Runtime domain serializes console arguments, whether the page is visible and focused, and how its dialogs
@@ -60,7 +61,7 @@
   document.getElementById("confirm").addEventListener("click", () => { R.dialogs.push(`confirm ${confirm("abh-confirm")}`); });
   const report = () => {
     const $ = (id) => document.getElementById(id);
-    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value }, btn: $("btn").getBoundingClientRect().toJSON() });
+    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value }, btn: $("btn").getBoundingClientRect().toJSON(), bottom: $("bottom").getBoundingClientRect().toJSON(), innerHeight });
     fetch("/report", { method: "POST", body: JSON.stringify(R) }).catch(() => {});
   };
   setInterval(report, 300);

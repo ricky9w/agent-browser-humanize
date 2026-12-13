@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Holds, Pressed, isAction } from "../src/hold.ts";
-import { CLEAR_SOURCE, FOCUS_SOURCE, SCROLL_ELEMENT_SOURCE } from "../src/recognize.ts";
+import { CLEAR_SOURCE, FOCUS_FORM_SOURCE, FOCUS_SOURCE, SCROLL_ELEMENT_SOURCE, SCROLL_INTO_VIEW_SOURCE } from "../src/recognize.ts";
 import { snapshot } from "../src/stats.ts";
 
 const stat = (name: string) => snapshot()[name] ?? 0;
@@ -31,7 +31,9 @@ describe("isAction", () => {
     for (const method of ["Input.dispatchMouseEvent", "Input.insertText", "Input.dispatchTouchEvent", "Input.synthesizeTapGesture", "Page.navigate", "Page.reload", "Page.navigateToHistoryEntry", "Page.close", "Target.closeTarget"]) {
       expect(isAction(method, {})).toBe(true);
     }
-    for (const functionDeclaration of [FOCUS_SOURCE, CLEAR_SOURCE]) expect(isAction("Runtime.callFunctionOn", { functionDeclaration, objectId: "o" })).toBe(true);
+    for (const functionDeclaration of [FOCUS_SOURCE, FOCUS_FORM_SOURCE, CLEAR_SOURCE, SCROLL_INTO_VIEW_SOURCE]) {
+      expect(isAction("Runtime.callFunctionOn", { functionDeclaration, objectId: "o" })).toBe(true);
+    }
     expect(isAction("Runtime.callFunctionOn", { functionDeclaration: SCROLL_ELEMENT_SOURCE, objectId: "o", arguments: [{ value: 0 }, { value: 50 }] })).toBe(true);
     expect(isAction("Runtime.evaluate", { expression: "window.scrollBy(0, 300)" })).toBe(true);
     for (const [method, params] of [

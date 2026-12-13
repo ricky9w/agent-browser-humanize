@@ -1,7 +1,7 @@
 // Turns agent-browser's instant CDP input into human-like input on the same session.
 // Only Input.* and the recognised agent-browser functions come here; everything else bypasses this module.
 import { MAX_TYPED, MOD, TYPING_CPS, TYPING_HOLD, keyEvent, modifierBit, modifierKeys, planTyping, usKey, type Key } from "./keyboard.ts";
-import { CLICK_HOLD, aimPoint, center, centralArea, contains, intersect, pickPoint, planPath, planWheel, quadRect, type Point, type Rect } from "./motion.ts";
+import { CLICK_HOLD, HOVER_DWELL, aimPoint, center, centralArea, contains, intersect, pickPoint, planPath, planWheel, quadRect, type Point, type Rect } from "./motion.ts";
 import { triangular, uniform, type Rand } from "./random.ts";
 import { recognize, type Recognized } from "./recognize.ts";
 import { count } from "./stats.ts";
@@ -31,9 +31,10 @@ const BURST_GAP_MS = 1000;
 /** Typing continues the previous rhythm when the last key went down less than this long ago (ms). */
 const RHYTHM_MS = 1500;
 /** How long an explicit key press is held (ms). */
-const PRESS_HOLD = [50, 110] as const;
+const PRESS_HOLD = [55, 125] as const;
 const UNDEFINED_RESULT = { result: { type: "undefined" } };
 const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "password", "tel", "url", "number"]);
+const EDITABLE_AX_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
 
 type Params = Record<string, any>;
 export type Job = (cdp: Cdp, state: InputState) => Promise<object>;
@@ -48,8 +49,15 @@ export class InputState {
   movedAt = -Infinity;
   /** The pressed button: when, and how far the proxy shifted the press from the client's point. */
   press?: { at: number; dx: number; dy: number };
+  /** The last button release, so a client's multi-click sequence (e.g. Press 1 -> Release 1 -> Press 2) is not duplicated. */
+  lastRelease?: { at: number; clickCount: number; point: Point };
+  /** When the last click finished, for a natural pause before typing into a newly focused field. */
+  lastClickUpAt = -Infinity;
   /** Modifiers held through explicit client key events. */
   heldMods = 0;
+  /** Timing of explicit modifier keyDown and non-modifier keyUp for natural chord spacing. */
+  lastModDownAt = -Infinity;
+  lastKeyUpAt = -Infinity;
   /** Keys the client pressed and has not released, by code. */
   keys = new Map<string, { at: number; modifiers: number; auto: number }>();
   /** Last typed character and when its key went down. */
@@ -65,13 +73,22 @@ const boxRect = (model: { content: number[]; border: number[] }) => {
   return content.right > content.left && content.bottom > content.top ? content : quadRect(model.border);
 };
 
-function isTextField(node: { nodeName?: string; attributes?: string[] }): boolean {
+function nodeAttrs(node: { attributes?: string[] }): Map<string, string> {
   const attrs = new Map<string, string>();
   for (let i = 0; i + 1 < (node.attributes?.length ?? 0); i += 2) attrs.set(node.attributes![i]!.toLowerCase(), node.attributes![i + 1]!);
+  return attrs;
+}
+
+function isTextField(node: { nodeName?: string; attributes?: string[] }): boolean {
+  const attrs = nodeAttrs(node);
   if (node.nodeName === "TEXTAREA") return true;
   if (node.nodeName === "INPUT") return TEXT_INPUT_TYPES.has((attrs.get("type") ?? "").toLowerCase());
   const editable = attrs.get("contenteditable");
   return editable !== undefined && editable.toLowerCase() !== "false";
+}
+
+function axProp(node: { properties?: Array<{ name: string; value?: { value?: unknown } }> }, name: string): unknown {
+  return node.properties?.find((p) => p.name === name)?.value?.value;
 }
 
 export class Humanizer {
@@ -95,7 +112,7 @@ export class Humanizer {
     }
     const js = recognize(method, params);
     if (!js) return undefined;
-    return async (cdp, s) => ((await this.js(cdp, s, js).catch(() => false)) ? UNDEFINED_RESULT : cdp.send(method, params));
+    return async (cdp, s) => (await this.js(cdp, s, js).catch(() => undefined)) ?? cdp.send(method, params);
   }
 
   // --- pointer -------------------------------------------------------------------------------------------------
@@ -128,11 +145,22 @@ export class Humanizer {
       case "mousePressed": {
         const at = this.stillAt(s, point) ?? (await this.moveTo(cdp, s, point, p.modifiers));
         const force = p.force ?? 0.5;
-        for (let n = 1; n < (p.clickCount ?? 1); n++) {
-          await send({ ...p, ...at, clickCount: n, force });
-          await this.clock.sleep(this.clickHold());
-          await send({ ...p, ...at, type: "mouseReleased", clickCount: n, buttons: 0, force: 0 });
-          await this.clock.sleep(uniform(this.clock.random, 80, 140));
+        const clicks = p.clickCount ?? 1;
+        const continued =
+          clicks > 1 &&
+          s.lastRelease?.clickCount === clicks - 1 &&
+          same(s.lastRelease.point, point) &&
+          this.clock.now() - s.lastRelease.at < 500;
+        if (continued) {
+          await this.sleepUntil(s.lastRelease!.at + uniform(this.clock.random, 80, 140));
+        } else {
+          if (this.clock.now() - s.movedAt < HOVER_DWELL[1]) await this.sleepUntil(s.movedAt + this.hoverDwell());
+          for (let n = 1; n < clicks; n++) {
+            await send({ ...p, ...at, clickCount: n, force });
+            await this.clock.sleep(this.clickHold());
+            await send({ ...p, ...at, type: "mouseReleased", clickCount: n, buttons: 0, force: 0 });
+            await this.clock.sleep(uniform(this.clock.random, 80, 140));
+          }
         }
         const pressedAt = this.clock.now();
         const result = await send({ ...p, ...at, force });
@@ -144,6 +172,9 @@ export class Humanizer {
         const at = this.mapped(s, point);
         if (s.press) await this.sleepUntil(s.press.at + this.clickHold());
         s.press = undefined;
+        const now = this.clock.now();
+        s.lastRelease = { at: now, clickCount: p.clickCount ?? 1, point };
+        s.lastClickUpAt = now;
         return send({ ...p, ...at, force: 0 });
       }
       case "mouseWheel": {
@@ -234,22 +265,39 @@ export class Humanizer {
     }
   }
 
-  /** Where an unknown pointer starts: somewhere in the viewport, preferably not right next to the target. */
+  /** Where an unknown pointer starts: entering from a viewport edge (mostly the top toolbar edge), away from the target. */
   private async startPoint(cdp: Cdp, to: Point): Promise<Point> {
-    const vp = (await this.viewport(cdp)) ?? { left: 0, top: 0, right: to.x * 2 + 1, bottom: to.y * 2 + 1 };
+    const vp = (await this.viewport(cdp)) ?? { left: 0, top: 0, right: Math.max(800, to.x * 2 + 1), bottom: Math.max(600, to.y * 2 + 1) };
+    const w = Math.max(1, vp.right - vp.left), h = Math.max(1, vp.bottom - vp.top);
+    const inset = Math.max(2, Math.min(20, Math.floor(Math.min(w, h) / 4)));
+    const margin = Math.min(40, Math.floor(Math.min(w, h) / 6));
+    const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(Math.round(v), lo), Math.max(lo, hi));
+    const r = this.clock.random;
     let p = to;
     for (let i = 0; i < 8; i++) {
-      p = { x: Math.round(uniform(this.clock.random, vp.left, vp.right - 1)), y: Math.round(uniform(this.clock.random, vp.top, vp.bottom - 1)) };
+      const u = r();
+      const xSpan: [number, number] = [vp.left + margin, vp.right - 1 - margin];
+      const ySpan: [number, number] = [vp.top + margin, vp.bottom - 1 - margin];
+      if (u < 0.65) {
+        p = { x: clamp(uniform(r, xSpan[0], xSpan[1]), vp.left, vp.right - 1), y: clamp(uniform(r, vp.top + 2, vp.top + inset), vp.top, vp.bottom - 1) };
+      } else if (u < 0.8) {
+        p = { x: clamp(uniform(r, vp.left + 2, vp.left + inset), vp.left, vp.right - 1), y: clamp(uniform(r, ySpan[0], ySpan[1]), vp.top, vp.bottom - 1) };
+      } else if (u < 0.95) {
+        p = { x: clamp(uniform(r, vp.right - inset, vp.right - 2), vp.left, vp.right - 1), y: clamp(uniform(r, ySpan[0], ySpan[1]), vp.top, vp.bottom - 1) };
+      } else {
+        p = { x: clamp(uniform(r, xSpan[0], xSpan[1]), vp.left, vp.right - 1), y: clamp(uniform(r, vp.bottom - inset, vp.bottom - 2), vp.top, vp.bottom - 1) };
+      }
       if (Math.hypot(p.x - to.x, p.y - to.y) >= 150) break;
     }
     return p;
   }
 
-  private async click(cdp: Cdp, at: Point) {
+  private async click(cdp: Cdp, s: InputState, at: Point) {
     const base = { x: at.x, y: at.y, button: "left", clickCount: 1 };
     await cdp.send("Input.dispatchMouseEvent", { ...base, type: "mousePressed", buttons: 1, force: 0.5 });
     await this.clock.sleep(this.clickHold());
     await cdp.send("Input.dispatchMouseEvent", { ...base, type: "mouseReleased", buttons: 0, force: 0 });
+    s.lastClickUpAt = this.clock.now();
   }
 
   private async wheel(cdp: Cdp, at: Point, dx: number, dy: number, modifiers?: number) {
@@ -281,10 +329,18 @@ export class Humanizer {
     }
     if (down) {
       const modifiers = Number(event.modifiers ?? 0) | s.heldMods | (k?.shift ? MOD.Shift : 0);
+      if (k?.unmodifiedText && !(modifiers & (MOD.Control | MOD.Meta)) && event.unmodifiedText === event.text) {
+        event.unmodifiedText = k.unmodifiedText;
+      }
       const auto = bit ? 0 : modifiers & ~s.heldMods;
       await this.pressModifiers(cdp, auto, s.heldMods);
+      if (!bit && s.heldMods && this.clock.now() - s.lastModDownAt < 25) {
+        await this.clock.sleep(uniform(this.clock.random, 25, 55));
+      }
       event.modifiers = modifiers;
-      s.keys.set(id, { at: this.clock.now(), modifiers, auto });
+      const now = this.clock.now();
+      s.keys.set(id, { at: now, modifiers, auto });
+      if (bit) s.lastModDownAt = now;
       count("key.press");
       return send(event);
     }
@@ -295,7 +351,11 @@ export class Humanizer {
         await this.sleepUntil(held.at + uniform(this.clock.random, PRESS_HOLD[0], PRESS_HOLD[1]));
         if (!bit) event.modifiers = held.modifiers;
       }
+      if (bit && this.clock.now() - s.lastKeyUpAt < 15) {
+        await this.clock.sleep(uniform(this.clock.random, 15, 40));
+      }
       const result = await send(event);
+      if (!bit) s.lastKeyUpAt = this.clock.now();
       if (held?.auto) await this.releaseModifiers(cdp, held.auto, s.heldMods);
       return result;
     }
@@ -331,7 +391,10 @@ export class Humanizer {
         return await cdp.send("Input.insertText", p);
       }
       const rhythm = s.prevChar !== undefined && now - s.typedAt < RHYTHM_MS;
-      const base = rhythm ? s.typedAt : now;
+      if (!rhythm && now - s.lastClickUpAt < 120) {
+        await this.sleepUntil(s.lastClickUpAt + uniform(this.clock.random, 120, 280));
+      }
+      const base = rhythm ? s.typedAt : this.clock.now();
       for (const step of planTyping(text, this.clock.random, this.cps, rhythm ? s.prevChar : undefined)) {
         await this.sleepUntil(base + step.at);
         if ("insertText" in step) {
@@ -354,52 +417,77 @@ export class Humanizer {
   private async tap(cdp: Cdp, k: Key, modifiers = 0, commands?: string[]): Promise<number> {
     const at = this.clock.now();
     await cdp.send("Input.dispatchKeyEvent", keyEvent("down", k, modifiers, commands));
-    await this.clock.sleep(triangular(this.clock.random, TYPING_HOLD[0], TYPING_HOLD[1], 60));
+    await this.clock.sleep(triangular(this.clock.random, TYPING_HOLD[0], TYPING_HOLD[1], 72));
     await cdp.send("Input.dispatchKeyEvent", keyEvent("up", k, modifiers));
     return at;
   }
 
   // --- recognised agent-browser functions ----------------------------------------------------------------------
 
-  /** Runs the human replacement; false when it does not apply and the original call should run instead. */
-  private js(cdp: Cdp, s: InputState, js: Recognized): Promise<boolean> {
+  /** Runs the human replacement; returns the CDP result to reply with, or undefined to run the original call. */
+  private async js(cdp: Cdp, s: InputState, js: Recognized): Promise<object | undefined> {
     switch (js.kind) {
       case "focus":
-        return this.focusByClick(cdp, s, js.objectId);
+        return this.focusByClick(cdp, s, js.objectId, js.form);
       case "clear":
-        return this.clearField(cdp, s);
-      case "scroll":
-        return js.objectId ? this.scrollElement(cdp, s, js.objectId, js.dx, js.dy) : this.scrollWindow(cdp, s, js.dx, js.dy);
+        return this.clearField(cdp, s, js.objectId);
+      case "scroll": {
+        const ok = js.objectId ? await this.scrollElement(cdp, s, js.objectId, js.dx, js.dy) : await this.scrollWindow(cdp, s, js.dx, js.dy);
+        return ok ? UNDEFINED_RESULT : undefined;
+      }
+      case "scrollIntoView":
+        return this.scrollIntoView(cdp, s, js.objectId);
     }
   }
 
   /** Focuses a text field the way a person does: by clicking into it. */
-  private async focusByClick(cdp: Cdp, s: InputState, objectId: string): Promise<boolean> {
+  private async focusByClick(cdp: Cdp, s: InputState, objectId: string, form = false): Promise<object | undefined> {
     const { node } = await cdp.send("DOM.describeNode", { objectId });
-    if (!isTextField(node)) return false;
+    if (!isTextField(node)) return undefined;
     const backendNodeId = node.backendNodeId;
     let at = await this.aimAtElement(cdp, backendNodeId);
+    if (!at) {
+      await this.scrollIntoView(cdp, s, objectId).catch(() => undefined);
+      at = await this.aimAtElement(cdp, backendNodeId);
+    }
     if (!at) {
       await cdp.send("DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => undefined);
       at = await this.aimAtElement(cdp, backendNodeId);
     }
-    if (!at) return false;
+    if (!at) return undefined;
     await this.path(cdp, s, at);
     s.client = s.chosen = at;
     s.movedAt = this.clock.now();
-    await this.click(cdp, at);
+    await this.clock.sleep(this.hoverDwell());
+    await this.click(cdp, s, at);
     // The click normally focused it; this keeps the original call's effect when it did not (a no-op otherwise).
     await cdp.send("DOM.focus", { backendNodeId }).catch(() => undefined);
     count("fill.focus.click");
-    return true;
+    if (!form) return UNDEFINED_RESULT;
+    const tag = String(node.nodeName ?? "").toLowerCase();
+    const type = tag === "input" ? (nodeAttrs(node).get("type") ?? "text").toLowerCase() : "";
+    return { result: { type: "object", value: { landed: true, tag, type } } };
   }
 
   /**
-   * Empties the focused field with select-all and Backspace. On macOS select-all is Meta+A, and Chrome gets the
-   * editing command for a shortcut from the OS there, which CDP key events bypass, so `selectAll` goes with the key.
-   * Elsewhere it is Control+A, which Chrome maps to select-all itself.
+   * Empties the focused field with select-all and Backspace when it holds text. Skips the shortcut when the
+   * accessibility tree confirms the field is already empty, and falls back to agent-browser's clear_control
+   * when a non-editor field is read-only so its refusal still runs. Never logs or retains the field's value.
    */
-  private async clearField(cdp: Cdp, s: InputState): Promise<boolean> {
+  private async clearField(cdp: Cdp, s: InputState, objectId: string): Promise<object | undefined> {
+    const ax = await cdp.send("Accessibility.getPartialAXTree", { objectId, fetchRelatives: false }).catch(() => undefined);
+    const axNode = ax?.nodes?.[0];
+    if (axNode && !axNode.ignored) {
+      const editable = axProp(axNode, "editable");
+      if (axProp(axNode, "readonly") === true && editable !== "richtext") return undefined;
+      if (editable !== undefined || EDITABLE_AX_ROLES.has(axNode.role?.value)) {
+        const val = axNode.value?.value;
+        if (val === undefined || val === null || String(val).length === 0) {
+          count("fill.clear.empty");
+          return UNDEFINED_RESULT;
+        }
+      }
+    }
     const r = this.clock.random, mac = await this.macOS();
     const modifier = usKey(mac ? "Meta" : "Control")!, bit = mac ? MOD.Meta : MOD.Control;
     await this.clock.sleep(uniform(r, 150, 300));
@@ -412,7 +500,30 @@ export class Humanizer {
     s.typedAt = await this.tap(cdp, usKey("Backspace")!);
     s.prevChar = "\b";
     count("fill.clear");
-    return true;
+    return UNDEFINED_RESULT;
+  }
+
+  /** Scrolls an element into the viewport's centre using wheel steps; falls back for nested scroll containers. */
+  private async scrollIntoView(cdp: Cdp, s: InputState, objectId: string): Promise<object | undefined> {
+    const { node } = await cdp.send("DOM.describeNode", { objectId });
+    const [rect, vp] = [await this.elementRect(cdp, node.backendNodeId, true), await this.layout(cdp)];
+    if (!rect || !vp) return undefined;
+    const inView = (r: Rect) => r.left >= 0 && r.right <= vp.width && r.top >= 0 && r.bottom <= vp.height;
+    const c = center(rect);
+    const maxX = Math.max(vp.contentWidth - vp.width, 0), maxY = Math.max(vp.contentHeight - vp.height, 0);
+    const targetX = Math.min(Math.max(vp.x + Math.round(c.x - vp.width / 2), 0), maxX);
+    const targetY = Math.min(Math.max(vp.y + Math.round(c.y - vp.height / 2), 0), maxY);
+    const dx = Math.round(targetX - vp.x), dy = Math.round(targetY - vp.y);
+    if (dx === 0 && dy === 0) {
+      if (!inView(rect)) return undefined;
+      count("scroll.intoView");
+      return UNDEFINED_RESULT;
+    }
+    if (!(await this.scrollWindow(cdp, s, dx, dy))) return undefined;
+    const afterRect = await this.elementRect(cdp, node.backendNodeId, true);
+    if (afterRect && !inView(afterRect)) return undefined;
+    count("scroll.intoView");
+    return UNDEFINED_RESULT;
   }
 
   private async scrollWindow(cdp: Cdp, s: InputState, dx: number, dy: number): Promise<boolean> {
@@ -503,6 +614,7 @@ export class Humanizer {
   // --- timing --------------------------------------------------------------------------------------------------
 
   private clickHold = () => triangular(this.clock.random, CLICK_HOLD[0], CLICK_HOLD[1], 95);
+  private hoverDwell = () => triangular(this.clock.random, HOVER_DWELL[0], HOVER_DWELL[1], 85);
 
   private async sleepUntil(time: number) {
     const wait = time - this.clock.now();

@@ -23,8 +23,13 @@ export interface WheelStep {
 
 /** How long a click holds the button (ms). */
 export const CLICK_HOLD = [60, 140] as const;
+/** How long the pointer pauses on target before pressing the button (ms). */
+export const HOVER_DWELL = [45, 160] as const;
 /** Farthest a chosen point may be from where the client aimed (px). */
 const AIM_RADIUS = 40;
+/** Minimum distance (px) before a move can mildly overshoot and correct. */
+const OVERSHOOT_MIN_PX = 180;
+const OVERSHOOT_CHANCE = 0.25;
 
 /** Bounding rectangle of a DOM.getBoxModel quad. */
 export function quadRect(quad: number[]): Rect {
@@ -62,30 +67,74 @@ export function aimPoint(box: Rect, aim: Point, rand: Rand): Point | undefined {
 }
 
 /**
- * A human-like pointer path from `from` to `to`: the duration grows with distance (100-700 ms), a step every
- * 8-16 ms, minimum-jerk easing, a slight curve and small jitter. Integer points; the last one is exactly `to`.
+ * A human-like pointer path from `from` to `to`: duration grows with distance (100-750 ms), a step every
+ * 8-16 ms, asymmetric Fitts velocity profile (peaking in the first half), a slight skewed/S curve, small jitter,
+ * and an occasional mild overshoot with a short corrective submovement on long moves. Integer points; the last
+ * one is exactly `to`.
  */
 export function planPath(from: Point, to: Point, rand: Rand): PathStep[] {
   const dx = to.x - from.x, dy = to.y - from.y, distance = Math.hypot(dx, dy);
   if (distance < 2) return [{ ...to, at: 0 }];
-  // The last step comes at the first tick past `duration`, so the path lasts at most 684 + 16 ms.
-  const duration = Math.min(684, Math.max(100, (100 + distance * 0.55) * uniform(rand, 0.85, 1.15)));
-  const bend = uniform(rand, -1, 1) * Math.min(distance * 0.12, 50);
-  const nx = -dy / distance, ny = dx / distance;
-  const steps: PathStep[] = [];
+  const ux = dx / distance, uy = dy / distance;
+  const nx = -uy, ny = ux;
   const same = (a: Point | undefined, b: Point) => a?.x === b.x && a.y === b.y;
+  const mj = (u: number) => u * u * u * (10 - 15 * u + 6 * u * u);
+
+  let mid: Point | undefined;
+  let corr = 0;
+  if (distance >= OVERSHOOT_MIN_PX && rand() < OVERSHOOT_CHANCE) {
+    const over = uniform(rand, 4, Math.min(14, distance * 0.04));
+    const lat = uniform(rand, -3, 3);
+    const candidate = { x: Math.round(to.x + ux * over + nx * lat), y: Math.round(to.y + uy * over + ny * lat) };
+    if (!same(candidate, to)) {
+      mid = candidate;
+      corr = uniform(rand, 50, 110);
+    }
+  }
+
+  const end1 = mid ?? to;
+  const dx1 = end1.x - from.x, dy1 = end1.y - from.y, dist1 = Math.hypot(dx1, dy1) || 1;
+  const nx1 = -dy1 / dist1, ny1 = dx1 / dist1;
+  // With overshoot the total lasts at most 734 + 16 ms; without, at most 684 + 16 ms.
+  const maxD1 = mid ? 734 - corr : 684;
+  const d1 = Math.min(maxD1, Math.max(100, (100 + distance * 0.55) * uniform(rand, 0.85, 1.15)));
+  const gamma = uniform(rand, 0.58, 0.82);
+  const bend = uniform(rand, -1, 1) * Math.min(distance * 0.12, 50);
+  const bend2 = uniform(rand, -0.22, 0.22) * Math.abs(bend);
+  const steps: PathStep[] = [];
+
   let t = uniform(rand, 8, 16);
-  for (; t < duration; t += uniform(rand, 8, 16)) {
-    const s = t / duration;
-    const eased = s * s * s * (10 - 15 * s + 6 * s * s);
-    const curve = 4 * s * (1 - s) * bend, jitter = 0.6 * (1 - s);
+  for (; t < d1; t += uniform(rand, 8, 16)) {
+    const s = t / d1;
+    const u = s ** gamma;
+    const eased = mj(u);
+    const curve = 4 * u * (1 - u) * bend + bend2 * Math.sin(2 * Math.PI * u);
+    const jitter = 0.6 * (1 - s);
     const p = {
-      x: Math.round(from.x + dx * eased + nx * curve + gaussian(rand) * jitter),
-      y: Math.round(from.y + dy * eased + ny * curve + gaussian(rand) * jitter),
+      x: Math.round(from.x + dx1 * eased + nx1 * curve + gaussian(rand) * jitter),
+      y: Math.round(from.y + dy1 * eased + ny1 * curve + gaussian(rand) * jitter),
       at: t,
     };
-    if (!same(steps.at(-1), p) && !same(to, p)) steps.push(p);
+    if (!same(steps.at(-1), p) && !same(end1, p)) steps.push(p);
   }
+
+  if (mid) {
+    if (!same(steps.at(-1), mid)) steps.push({ ...mid, at: t });
+    const t0 = t;
+    const cdx = to.x - mid.x, cdy = to.y - mid.y;
+    for (t += uniform(rand, 8, 16); t - t0 < corr; t += uniform(rand, 8, 16)) {
+      const s = (t - t0) / corr;
+      const eased = mj(s);
+      const jitter = 0.25 * (1 - s);
+      const p = {
+        x: Math.round(mid.x + cdx * eased + gaussian(rand) * jitter),
+        y: Math.round(mid.y + cdy * eased + gaussian(rand) * jitter),
+        at: t,
+      };
+      if (!same(steps.at(-1), p) && !same(to, p)) steps.push(p);
+    }
+  }
+
   steps.push({ ...to, at: t });
   return steps;
 }

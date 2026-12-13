@@ -23,17 +23,18 @@ This assumes the setup from the project README: agent-browser's `cdp` points at 
 
 ## What pages can see
 
-The proxy turns `click`, `hover`, `check`, `fill`, `type`, `press`, `scroll` and `mouse wheel` into human input: the pointer travels along a random path to a random point in the element, clicks are held briefly, text is typed key by key at a typist's speed, and scrolling uses wheel steps. Use these commands as usual. Text longer than 120 characters is inserted at once, so use `fill` for long text.
+The proxy turns `click`, `hover`, `check`, `fill`, `type`, `press`, `scroll`, `scrollintoview` and `mouse wheel` into human input: the pointer enters from a viewport edge, travels along an asymmetric path to a random point in the element, pauses briefly before pressing, holds clicks naturally, types text key by key at an everyday desktop speed, and scrolls with wheel steps. On an already-empty field, `fill` clicks and types directly without sending select-all or Backspace. Text longer than 120 characters is inserted at once, so use `fill` for long text. Nested scrollable containers in `scrollintoview` may still fall back to native scrolling.
 
 These still run page JavaScript, change the DOM or produce input no person could, and pages can detect them:
 
 - `find`, `nth` and CSS selectors: use refs from `snapshot` instead.
 - `select`: open the dropdown with `click`, or Tab to it, then `press` the option's first letter, arrow keys and Enter.
-- `scrollintoview`: use `scroll`.
 - `screenshot --full`, `--annotate` and element screenshots: capture the viewport only.
 - `eval`: only when nothing else works.
 
-Keep a human pace: wait 1–3 seconds after a page loads before acting, and do not fire actions back to back. Every `snapshot` scans the page, so read it once, act on its refs, and snapshot again only after the page changes.
+Keep an organic human pace: avoid fixed integer `sleep` loops (such as always running `sleep 2` or `sleep 3`) and do not fire actions back to back. On a freshly opened page, vary your pauses and scroll or read before jumping straight into the target form.
+
+Do not rely solely on `snapshot -i`: `-i` lists only interactive controls and hides `<p>` text, status banners, and `role="alert"` risk or validation messages. Whenever clicking a button or submitting a form does not advance the page as expected, run a full `snapshot` (without `-i`) or `get text` to read page messages before acting again. Every `snapshot` scans the page, so read it once, act on its refs, and snapshot again only after the page changes.
 
 ## Console output and page errors
 
@@ -45,7 +46,7 @@ To debug, run `agent-browser-humanize runtime on <session>`. It enables the Runt
 
 - Dialogs stay open. When a command reports an `alert`, `confirm` or leave-page dialog, wait a second or two, then `dialog accept` or `dialog dismiss` as intended.
 - Other sessions and agents may use the browser at the same time. They share its cookies, accounts and download setting: run important actions on one account one after another, and after a download, check that the file arrived and download it again if it did not.
-- For sign-ins, use the credential tool your environment provides; never ask for secrets in chat. When a step turns out to need a person, ask them to take over, naming the site, the tab's title and the step.
+- For sign-ins, use the credential tool your environment provides; never ask for secrets in chat. In high-risk flows (account registration, auth, or anti-bot gates), if a site displays a risk block, CAPTCHA, or repeated verification failure, stop immediately instead of retrying blindly and ask the user to take over, naming the site, the tab's title and the step.
 - `The user has taken over this tab. Wait until they hand it back.` means a person is using your tab. Stop acting on it; reading it (`snapshot`, `get`, `screenshot`) is fine. Wait for them to hand it back, then try again.
 - If agent-browser cannot connect (Chrome or the proxy is not running), report it. Do not fall back to headless or start another browser.
 - Whether a site lets you in also depends on the network and the account, which the proxy does not change. If you are blocked, report it. Do not change the User-Agent or other identity settings: that only makes the browser inconsistent.

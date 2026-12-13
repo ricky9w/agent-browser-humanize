@@ -448,6 +448,11 @@ async function clicks() {
   const moves = mdowns.map((d, i) => ev.slice(i ? ev.indexOf(mdowns[i - 1]!) : 0, ev.indexOf(d)).filter((e) => e.type === "mousemove").length);
   // The double click aims at the button clicked just before, so the pointer stays where it is.
   check("pointer travels a path before each new target", moves.slice(0, 7).every((m) => m >= 3) && moves[7] === 0, `mouse moves per click ${moves.join(",")}`);
+  const dwells = mdowns.slice(0, 7).map((d) => {
+    const prevMove = ev.slice(0, ev.indexOf(d)).findLast((e) => e.type === "mousemove");
+    return prevMove ? d.t - prevMove.t : NaN;
+  });
+  check("pre-click hover dwell ~45-160 ms", mostly(dwells, 40, 220), `ms ${stats(dwells).text}`);
   const [d1, d2] = mdowns.slice(-2);
   const gap = d2!.t - after(ev, ev.indexOf(d1!), (e) => e.type === "mouseup")!.t;
   check("dblclick is two clicks 80-140 ms apart", d1!.detail === 1 && d2!.detail === 2 && gap >= 78 && gap <= 145 && ev.some((e) => e.type === "dblclick"), `gap ${gap.toFixed(1)} ms`);
@@ -485,12 +490,15 @@ async function keyboard() {
   const inputs = ev.filter((e) => e.type === "input");
   check("no untrusted input events", inputs.every((e) => e.trusted), `${inputs.length} input events`);
 
-  // Select-all is Meta+A when Chrome runs on macOS, Control+A elsewhere.
-  const clear = part(1);
+  // Empty field fill skips select-all and Backspace; non-empty field clears with Meta+A (macOS) or Control+A + Backspace.
   const mod = (await macOSBrowser(upstream)()) ? { key: "Meta", flag: "meta" } : { key: "Control", flag: "ctrl" };
+  const emptyPart = part(0);
+  const emptyCleared = emptyPart.some((e) => e.type === "keydown" && (e.key === "Backspace" || (e.key === "a" && e[mod.flag])));
+  check("fill on an empty field skips select-all and Backspace", !emptyCleared);
+  const clear = part(1);
   const selectAll = clear.find((e) => e.type === "keydown" && e.key === "a" && e[mod.flag]);
   check(
-    `fill clears with ${mod.key}+A and Backspace`,
+    `fill clears non-empty field with ${mod.key}+A and Backspace`,
     !!selectAll && clear.some((e) => e.type === "keydown" && e.code === `${mod.key}Left`) && clear.some((e) => e.inputType === "deleteContentBackward" && e.trusted) && v2.includes("Pat O'Neil") && !v2.includes("Jamie"),
     `value ${v2}`,
   );
@@ -502,8 +510,8 @@ async function keyboard() {
   const t4 = typing(part(3));
   const holds = stats(t4.holds);
   check(`120-char fill within agent-browser's 30 s`, f4.code === 0 && f4.ms < 30000 && t4.downs.length === sentence.length, `${(f4.ms / 1000).toFixed(1)} s, ${t4.downs.length} key-downs`);
-  check("typing speed 8-10 chars/s", t4.cps >= 7.5 && t4.cps <= 10.5, `${t4.cps.toFixed(2)} chars/s (${name.length}-char fill: ${t1.cps.toFixed(2)})`);
-  check("key holds ~40-90 ms, some rollover", mostly(t4.holds, 35, 100) && t4.rollovers > 0, `ms ${holds.text}, ${t4.rollovers} rollovers`);
+  check("typing speed ~6 chars/s", t4.cps >= 4.5 && t4.cps <= 7.8, `${t4.cps.toFixed(2)} chars/s (${name.length}-char fill: ${t1.cps.toFixed(2)})`);
+  check("key holds ~45-115 ms, some rollover", mostly(t4.holds, 40, 125) && t4.rollovers > 0, `ms ${holds.text}, ${t4.rollovers} rollovers`);
   check("values are right", r.values.name === sentence && r.values.bio === long);
   console.log(`      fill times: ${[f1, f2, f3, f4].map((f) => `${(f.ms / 1000).toFixed(1)} s`).join(", ")}`);
 }
@@ -521,6 +529,15 @@ async function scrolling() {
   check("scroll → trusted wheel steps", wheels.length >= 3 && wheels.every((e) => e.trusted && Math.abs(e.deltaY) >= 79 && Math.abs(e.deltaY) <= 121), `${wheels.length} wheel events, deltaY ${wheels.map((e) => Math.round(e.deltaY)).join(",")}`);
   check("element scrolled as asked", Math.abs(r1.boxScroll - 200) <= 2, `box ${r1.boxScroll}`);
   check("window scrolled as asked", Math.abs(r2.scrollY - 600) <= 2, `scrollY ${r2.scrollY}; box ${r1.boxScroll} -> ${r2.boxScroll} (a panel under the pointer takes wheel steps, as for a person)`);
+  const wheelsBefore = wheels.length;
+  await ab("scrollintoview", "#bottom");
+  const r3 = await report(tag);
+  const wheelsAfter = (r3.events as Ev[]).filter((e) => e.type === "wheel").length;
+  check(
+    "scrollintoview uses wheel steps and brings target into view",
+    wheelsAfter > wheelsBefore && r3.bottom.top >= 0 && r3.bottom.bottom <= r3.innerHeight + 2,
+    `${wheelsAfter - wheelsBefore} wheel events, bottom top=${Math.round(r3.bottom.top)} bottom=${Math.round(r3.bottom.bottom)} innerHeight=${r3.innerHeight}`,
+  );
   const shot = join(work, "shot.png");
   await ab("screenshot", shot);
   const image = await png(shot);

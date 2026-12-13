@@ -31,6 +31,9 @@ export interface Element {
   rect: Rect;
   nodeName?: string;
   attributes?: string[];
+  value?: string;
+  readonly?: boolean;
+  contentEditable?: boolean;
 }
 
 export interface Sent {
@@ -47,6 +50,7 @@ export function fakePage(
 ) {
   const sent: Sent[] = [];
   const scroll = { x: 0, y: 0 };
+  const viewRect = (r: Rect): Rect => ({ left: r.left - scroll.x, top: r.top - scroll.y, right: r.right - scroll.x, bottom: r.bottom - scroll.y });
   const quad = (r: Rect) => [r.left, r.top, r.right, r.top, r.right, r.bottom, r.left, r.bottom];
   const cdp: Cdp = {
     async send(method, params = {}) {
@@ -55,17 +59,38 @@ export function fakePage(
       switch (method) {
         case "DOM.getNodeForLocation": {
           if (!Number.isInteger(p.x) || !Number.isInteger(p.y)) throw new Error("Invalid parameters");
-          const hit = elements.findLast((e) => p.x >= e.rect.left && p.x <= e.rect.right && p.y >= e.rect.top && p.y <= e.rect.bottom);
+          const hit = elements.findLast((e) => {
+            const r = viewRect(e.rect);
+            return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
+          });
           if (!hit) throw new Error("No node found at given location");
           return { backendNodeId: hit.id, frameId: "F" };
         }
         case "DOM.getBoxModel": {
           const e = elements.find((e) => e.id === p.backendNodeId)!;
-          return { model: { content: quad(e.rect), border: quad(e.rect) } };
+          const r = viewRect(e.rect);
+          return { model: { content: quad(r), border: quad(r) } };
         }
         case "DOM.describeNode": {
           const e = elements.find((e) => `obj-${e.id}` === p.objectId || e.id === p.backendNodeId)!;
           return { node: { backendNodeId: e.id, nodeName: e.nodeName ?? "DIV", attributes: e.attributes ?? [] } };
+        }
+        case "Accessibility.getPartialAXTree": {
+          const e = elements.find((e) => `obj-${e.id}` === p.objectId || e.id === p.backendNodeId);
+          if (!e || (e.value === undefined && e.readonly === undefined && e.contentEditable === undefined)) return {};
+          const editable = e.contentEditable ? "richtext" : "plaintext";
+          return {
+            nodes: [
+              {
+                role: { value: e.contentEditable ? "generic" : "textbox" },
+                ...(e.value ? { value: { type: "string", value: e.value } } : {}),
+                properties: [
+                  { name: "editable", value: { type: "token", value: editable } },
+                  { name: "readonly", value: { type: "boolean", value: !!e.readonly } },
+                ],
+              },
+            ],
+          };
         }
         case "Page.getLayoutMetrics":
           return {

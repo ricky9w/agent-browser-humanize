@@ -1,19 +1,19 @@
 // US keyboard layout and typing plans. Pure: timing and randomness only, no I/O.
 import { gaussian, triangular, uniform, type Rand } from "./random.ts";
 
-/** Average typing speed in characters per second (a professional typist). AGENT_BROWSER_HUMANIZE_CPS overrides it. */
-export const TYPING_CPS = 9;
+/** Average typing speed in characters per second (an everyday desktop typist). AGENT_BROWSER_HUMANIZE_CPS overrides it. */
+export const TYPING_CPS = 6;
 /** Longest text that is typed key by key; longer text is inserted in one go. */
 export const MAX_TYPED = 120;
 /** How long a typed key is held (ms), unless it rolls over into the next key. */
-export const TYPING_HOLD = [40, 90] as const;
+export const TYPING_HOLD = [45, 115] as const;
 /** Shortest gap between releasing one key and pressing the next (ms). */
 const RELEASE_GAP = 10;
 /** Shortest key-down to key-down interval (ms). */
 const MIN_INTERVAL = 55;
 const ROLLOVER_CHANCE = 0.12;
 /** Mean of the pause factors below over ordinary English text, so the average speed stays at the target. */
-const EXPECTED_FACTOR = 1.08;
+const EXPECTED_FACTOR = 1.15;
 
 export const MOD = { Alt: 1, Control: 2, Meta: 4, Shift: 8 } as const;
 
@@ -25,6 +25,8 @@ export interface Key {
   shift?: boolean;
   /** Text the key produces. */
   text?: string;
+  /** Unshifted text of the physical key (e.g. "2" for "@", "a" for "A"). */
+  unmodifiedText?: string;
   location?: number;
 }
 
@@ -33,12 +35,12 @@ const add = (k: Key) => layout.set(k.key, k);
 for (let i = 0; i < 26; i++) {
   const lower = String.fromCharCode(97 + i), upper = lower.toUpperCase();
   add({ key: lower, code: `Key${upper}`, keyCode: 65 + i, text: lower });
-  add({ key: upper, code: `Key${upper}`, keyCode: 65 + i, text: upper, shift: true });
+  add({ key: upper, code: `Key${upper}`, keyCode: 65 + i, text: upper, unmodifiedText: lower, shift: true });
 }
 const shiftedDigits = ")!@#$%^&*(";
 for (let d = 0; d < 10; d++) {
   add({ key: String(d), code: `Digit${d}`, keyCode: 48 + d, text: String(d) });
-  add({ key: shiftedDigits[d]!, code: `Digit${d}`, keyCode: 48 + d, text: shiftedDigits[d], shift: true });
+  add({ key: shiftedDigits[d]!, code: `Digit${d}`, keyCode: 48 + d, text: shiftedDigits[d], unmodifiedText: String(d), shift: true });
 }
 for (const [plain, shifted, code, keyCode] of [
   ["`", "~", "Backquote", 192], ["-", "_", "Minus", 189], ["=", "+", "Equal", 187],
@@ -47,7 +49,7 @@ for (const [plain, shifted, code, keyCode] of [
   [".", ">", "Period", 190], ["/", "?", "Slash", 191],
 ] as const) {
   add({ key: plain, code, keyCode, text: plain });
-  add({ key: shifted, code, keyCode, text: shifted, shift: true });
+  add({ key: shifted, code, keyCode, text: shifted, unmodifiedText: plain, shift: true });
 }
 add({ key: " ", code: "Space", keyCode: 32, text: " " });
 add({ key: "Enter", code: "Enter", keyCode: 13, text: "\r" });
@@ -78,7 +80,7 @@ export function keyEvent(type: "down" | "up", k: Key, modifiers = 0, commands?: 
   if (type === "down") {
     const text = modifiers & (MOD.Control | MOD.Meta) ? undefined : k.text;
     event.type = text ? "keyDown" : "rawKeyDown";
-    if (text) Object.assign(event, { text, unmodifiedText: text });
+    if (text) Object.assign(event, { text, unmodifiedText: k.unmodifiedText ?? text });
     if (commands) event.commands = commands;
   }
   return event;
@@ -104,11 +106,18 @@ function units(text: string): Unit[] {
   return out;
 }
 
-/** Pause factor before typing `unit` after the character `before`: longer after spaces, punctuation and line breaks. */
-function pauseFactor(unit: Unit, before: string): number {
-  let factor = { " ": 1.3, "\n": 2, "\t": 1.6, "\b": 2.2 }[before] ?? (".,;:!?".includes(before) ? 1.8 : 1);
-  if (unit.key?.shift && !layout.get(before)?.shift) factor += 0.15;
-  if (unit.text === before) factor *= 0.85;
+const isAlpha = (c: string) => /^[a-zA-Z]$/.test(c);
+const isDigit = (c: string) => /^[0-9]$/.test(c);
+const isSymbol = (u: Unit) => !!u.key?.text && /[^a-zA-Z0-9 \r]/.test(u.key.text);
+
+/** Pause factor before typing `unit` after `before`: longer after spaces, punctuation, symbols and row switches. */
+function pauseFactor(unit: Unit, before: string, rand: Rand): number {
+  let factor = { " ": 1.3, "\n": 2, "\t": 1.6, "\b": 2.2 }[before] ?? (".,;:!?".includes(before) ? 1.65 : 1);
+  if (before === " " && rand() < 0.1) factor *= uniform(rand, 1.25, 1.85);
+  if (isSymbol(unit)) factor += 0.35;
+  if ((isAlpha(unit.text) && isDigit(before)) || (isDigit(unit.text) && isAlpha(before))) factor += 0.25;
+  if (unit.key?.shift && !layout.get(before)?.shift) factor += 0.2;
+  if (unit.text === before) factor *= 0.8;
   return factor;
 }
 
@@ -126,8 +135,8 @@ export function planTyping(text: string, rand: Rand, cps = TYPING_CPS, prev?: st
   const intervals = list.map((unit, i) => {
     const before = i ? list[i - 1]!.text.at(-1)! : prev;
     if (before === undefined) return 0;
-    const noise = Math.exp(0.25 * gaussian(rand) - 0.03125); // lognormal with mean 1
-    return Math.max(MIN_INTERVAL, mean * pauseFactor(unit, before) * noise);
+    const noise = Math.exp(0.35 * gaussian(rand) - 0.06125); // lognormal with mean 1
+    return Math.max(MIN_INTERVAL, Math.min(mean * 4.5, mean * pauseFactor(unit, before, rand) * noise));
   });
   const shiftKey = layout.get("Shift")!;
   const steps: TypingStep[] = [];
@@ -159,7 +168,7 @@ export function planTyping(text: string, rand: Rand, cps = TYPING_CPS, prev?: st
     steps.push({ at: down, key: keyEvent("down", key, modifiers) });
     const next = list[i + 1];
     const roll = !rolledIn && canRoll(unit) && canRoll(next) && next!.text !== unit.text && rand() < ROLLOVER_CHANCE;
-    let hold = triangular(rand, TYPING_HOLD[0], TYPING_HOLD[1], 60);
+    let hold = triangular(rand, TYPING_HOLD[0], TYPING_HOLD[1], 72);
     if (roll) hold = intervals[i + 1]! + uniform(rand, 8, 30);
     else if (next) hold = Math.min(hold, Math.max(TYPING_HOLD[0], intervals[i + 1]! - RELEASE_GAP));
     steps.push({ at: down + hold, key: keyEvent("up", key, modifiers) });

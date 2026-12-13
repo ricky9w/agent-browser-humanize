@@ -1,15 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { Humanizer, InputState } from "../src/humanize.ts";
 import { MOD } from "../src/keyboard.ts";
+import { CLEAR_SOURCE, FOCUS_FORM_SOURCE, SCROLL_INTO_VIEW_SOURCE } from "../src/recognize.ts";
 import { fakeClock, fakePage, ofType, type Element } from "./helpers.ts";
 
 const button: Element = { id: 7, rect: { left: 32, top: 86.9, right: 88.3, bottom: 102.4 }, nodeName: "BUTTON" };
-const input: Element = { id: 9, rect: { left: 80, top: 130, right: 260, bottom: 152 }, nodeName: "INPUT", attributes: ["id", "name", "type", "text"] };
+const input: Element = { id: 9, rect: { left: 80, top: 130, right: 260, bottom: 152 }, nodeName: "INPUT", attributes: ["id", "name", "type", "text"], value: "existing" };
+const emptyInput: Element = { id: 10, rect: { left: 80, top: 180, right: 260, bottom: 202 }, nodeName: "INPUT", attributes: ["id", "empty", "type", "email"], value: "" };
+const readonlyInput: Element = { id: 11, rect: { left: 80, top: 230, right: 260, bottom: 252 }, nodeName: "INPUT", attributes: ["id", "ro", "type", "text", "readonly", ""], value: "locked", readonly: true };
+const offscreenTarget: Element = { id: 12, rect: { left: 80, top: 1800, right: 260, bottom: 1840 }, nodeName: "DIV" };
 const body: Element = { id: 1, rect: { left: 0, top: 0, right: 1200, bottom: 3000 }, nodeName: "BODY" };
 
 function setup(seed = 1, options: Parameters<typeof fakePage>[2] = {}, macOS = false) {
   const clock = fakeClock(seed);
-  const page = fakePage(clock, [body, button, input], options);
+  const page = fakePage(clock, [body, button, input, emptyInput, readonlyInput, offscreenTarget], options);
   const humanizer = new Humanizer(clock, { macOS: async () => macOS });
   const state = new InputState();
   const run = (method: string, params: Record<string, any>) => humanizer.match(method, params)!(page.cdp, state);
@@ -17,7 +21,7 @@ function setup(seed = 1, options: Parameters<typeof fakePage>[2] = {}, macOS = f
 }
 
 describe("pointer", () => {
-  test("click: human path to a random integer point, 0.5 pressure, 60-140 ms hold", async () => {
+  test("click: human path to a random integer point, hover dwell 45-160 ms, 0.5 pressure, 60-140 ms hold", async () => {
     const { run, sent, clock } = setup();
     const center = { x: 60.15, y: 94.65 };
     expect(await run("Input.dispatchMouseEvent", { type: "mouseMoved", ...center })).toEqual({});
@@ -32,8 +36,24 @@ describe("pointer", () => {
     const [press] = ofType(sent, "Input.dispatchMouseEvent", "mousePressed"), [release] = ofType(sent, "Input.dispatchMouseEvent", "mouseReleased");
     expect(press!.params).toMatchObject({ x: end.x, y: end.y, force: 0.5, clickCount: 1 });
     expect(release!.params).toMatchObject({ x: end.x, y: end.y, force: 0 });
+    const dwell = press!.at - moves.at(-1)!.at;
+    expect(dwell).toBeGreaterThanOrEqual(45);
+    expect(dwell).toBeLessThanOrEqual(160);
     expect(release!.at - pressAt).toBeGreaterThanOrEqual(60);
     expect(release!.at - pressAt).toBeLessThanOrEqual(140);
+  });
+
+  test("initial pointer move starts near a viewport edge, predominantly the top edge", async () => {
+    let topEdge = 0;
+    for (let seed = 1; seed <= 40; seed++) {
+      const { run, sent } = setup(seed);
+      await run("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 400 });
+      const first = ofType(sent, "Input.dispatchMouseEvent", "mouseMoved")[0]!.params;
+      const nearEdge = first.y <= 60 || first.y >= 740 || first.x <= 60 || first.x >= 1140;
+      expect(nearEdge).toBe(true);
+      if (first.y <= 60) topEdge++;
+    }
+    expect(topEdge).toBeGreaterThan(15);
   });
 
   test("a covered point falls back to the client's point, rounded", async () => {
@@ -42,16 +62,27 @@ describe("pointer", () => {
     expect(ofType(sent, "Input.dispatchMouseEvent", "mouseMoved").at(-1)!.params).toMatchObject({ x: 2000, y: 6 });
   });
 
-  test("double click becomes two clicks", async () => {
-    const { run, sent } = setup();
+  test("double click: bare clickCount 2 expands to two clicks; 0.45.0 Press(1)->Release(1)->Press(2)->Release(2) is not duplicated", async () => {
+    const bare = setup();
     const p = { x: 60.15, y: 94.65, button: "left" };
-    await run("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
-    await run("Input.dispatchMouseEvent", { ...p, type: "mousePressed", buttons: 1, clickCount: 2 });
-    await run("Input.dispatchMouseEvent", { ...p, type: "mouseReleased", buttons: 0, clickCount: 2 });
-    const clicks = sent.filter((s) => s.params.type === "mousePressed" || s.params.type === "mouseReleased");
-    expect(clicks.map((s) => `${s.params.type}:${s.params.clickCount}`)).toEqual(["mousePressed:1", "mouseReleased:1", "mousePressed:2", "mouseReleased:2"]);
-    const gap = clicks[2]!.at - clicks[1]!.at;
-    expect(gap >= 80 && gap <= 140).toBe(true);
+    await bare.run("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+    await bare.run("Input.dispatchMouseEvent", { ...p, type: "mousePressed", buttons: 1, clickCount: 2 });
+    await bare.run("Input.dispatchMouseEvent", { ...p, type: "mouseReleased", buttons: 0, clickCount: 2 });
+    const bareClicks = bare.sent.filter((s) => s.params.type === "mousePressed" || s.params.type === "mouseReleased");
+    expect(bareClicks.map((s) => `${s.params.type}:${s.params.clickCount}`)).toEqual(["mousePressed:1", "mouseReleased:1", "mousePressed:2", "mouseReleased:2"]);
+    const bareGap = bareClicks[2]!.at - bareClicks[1]!.at;
+    expect(bareGap >= 80 && bareGap <= 140).toBe(true);
+
+    const seq = setup(2);
+    await seq.run("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+    await seq.run("Input.dispatchMouseEvent", { ...p, type: "mousePressed", buttons: 1, clickCount: 1 });
+    await seq.run("Input.dispatchMouseEvent", { ...p, type: "mouseReleased", buttons: 0, clickCount: 1 });
+    await seq.run("Input.dispatchMouseEvent", { ...p, type: "mousePressed", buttons: 1, clickCount: 2 });
+    await seq.run("Input.dispatchMouseEvent", { ...p, type: "mouseReleased", buttons: 0, clickCount: 2 });
+    const seqClicks = seq.sent.filter((s) => s.params.type === "mousePressed" || s.params.type === "mouseReleased");
+    expect(seqClicks.map((s) => `${s.params.type}:${s.params.clickCount}`)).toEqual(["mousePressed:1", "mouseReleased:1", "mousePressed:2", "mouseReleased:2"]);
+    const seqGap = seqClicks[2]!.at - seqClicks[1]!.at;
+    expect(seqGap >= 80 && seqGap <= 140).toBe(true);
   });
 
   test("moves that already form a path pass through; a repeated target does not move again", async () => {
@@ -89,8 +120,8 @@ describe("keyboard", () => {
     expect(keys.filter((k) => k.params.key === "Shift").map((k) => k.params.type)).toEqual(["rawKeyDown", "keyUp", "rawKeyDown", "keyUp", "rawKeyDown", "keyUp"]);
     expect(keys.find((k) => k.params.key === "@")!.params).toMatchObject({ code: "Digit2", windowsVirtualKeyCode: 50, modifiers: MOD.Shift });
     const seconds = (clock.time - start) / 1000;
-    expect(8 / seconds).toBeGreaterThan(5);
-    expect(8 / seconds).toBeLessThan(14);
+    expect(8 / seconds).toBeGreaterThan(3);
+    expect(8 / seconds).toBeLessThan(10);
   });
 
   test("text over 120 characters is inserted unchanged", async () => {
@@ -110,18 +141,18 @@ describe("keyboard", () => {
     expect(clock.time).toBe(tail);
   });
 
-  test("press of a shifted symbol: code filled, real Shift around it, held 50-110 ms", async () => {
+  test("press of a shifted symbol: code and unmodifiedText fixed, real Shift around it, held 55-125 ms", async () => {
     const { run, sent } = setup();
     await run("Input.dispatchKeyEvent", { type: "keyDown", key: "@", code: "", text: "@", unmodifiedText: "@", windowsVirtualKeyCode: 0 });
     await run("Input.dispatchKeyEvent", { type: "keyUp", key: "@", code: "", windowsVirtualKeyCode: 0 });
     expect(sent.map((s) => `${s.params.type}:${s.params.key}`)).toEqual(["rawKeyDown:Shift", "keyDown:@", "keyUp:@", "keyUp:Shift"]);
-    expect(sent[1]!.params).toMatchObject({ code: "Digit2", windowsVirtualKeyCode: 50, modifiers: MOD.Shift, text: "@" });
+    expect(sent[1]!.params).toMatchObject({ code: "Digit2", windowsVirtualKeyCode: 50, modifiers: MOD.Shift, text: "@", unmodifiedText: "2" });
     expect(sent[0]!.params).toMatchObject({ code: "ShiftLeft", windowsVirtualKeyCode: 16, location: 1 });
     const hold = sent[2]!.at - sent[1]!.at;
-    expect(hold >= 50 && hold <= 110).toBe(true);
+    expect(hold >= 55 && hold <= 125).toBe(true);
   });
 
-  test("explicit modifier keys get their code, key code and location", async () => {
+  test("explicit modifier keys get their code, key code, location and natural chord spacing", async () => {
     const { run, sent } = setup();
     await run("Input.dispatchKeyEvent", { type: "keyDown", key: "Shift" });
     await run("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65 });
@@ -129,6 +160,8 @@ describe("keyboard", () => {
     await run("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift" });
     expect(sent[0]!.params).toMatchObject({ code: "ShiftLeft", windowsVirtualKeyCode: 16, location: 1, modifiers: MOD.Shift });
     expect(sent[1]!.params.modifiers).toBe(MOD.Shift);
+    expect(sent[1]!.at - sent[0]!.at).toBeGreaterThanOrEqual(25);
+    expect(sent[3]!.at - sent[2]!.at).toBeGreaterThanOrEqual(15);
     expect(sent.at(-1)!.params).toMatchObject({ code: "ShiftLeft", modifiers: 0 });
     expect(sent).toHaveLength(4);
   });
@@ -136,14 +169,26 @@ describe("keyboard", () => {
 
 describe("agent-browser functions", () => {
   const focus = { functionDeclaration: "function() { this.focus(); }", objectId: "obj-9", returnByValue: true };
+  const focusForm = { functionDeclaration: FOCUS_FORM_SOURCE, objectId: "obj-10", returnByValue: true, awaitPromise: true };
 
-  test("fill focus becomes a click into the field", async () => {
+  test("focus becomes a click into the field with hover dwell", async () => {
     const { run, sent } = setup();
     expect(await run("Runtime.callFunctionOn", focus)).toEqual({ result: { type: "undefined" } });
-    const press = ofType(sent, "Input.dispatchMouseEvent", "mousePressed")[0]!.params;
-    expect(press.x >= 80 && press.x <= 260 && press.y >= 130 && press.y <= 152).toBe(true);
+    const moves = ofType(sent, "Input.dispatchMouseEvent", "mouseMoved");
+    const press = ofType(sent, "Input.dispatchMouseEvent", "mousePressed")[0]!;
+    expect(press.params.x >= 80 && press.params.x <= 260 && press.params.y >= 130 && press.params.y <= 152).toBe(true);
+    const dwell = press.at - moves.at(-1)!.at;
+    expect(dwell >= 45 && dwell <= 160).toBe(true);
     expect(sent.at(-1)).toMatchObject({ method: "DOM.focus", params: { backendNodeId: 9 } });
     expect(sent.some((s) => s.method === "Runtime.callFunctionOn")).toBe(false);
+  });
+
+  test("0.45.0 focusForm clicks text fields and returns { landed: true, tag, type }; non-text fields pass through", async () => {
+    const { run, sent } = setup();
+    expect(await run("Runtime.callFunctionOn", focusForm)).toEqual({ result: { type: "object", value: { landed: true, tag: "input", type: "email" } } });
+    expect(sent.some((s) => s.method === "Runtime.callFunctionOn")).toBe(false);
+    await run("Runtime.callFunctionOn", { ...focusForm, objectId: "obj-7" });
+    expect(sent.at(-1)).toMatchObject({ method: "Runtime.callFunctionOn", params: { objectId: "obj-7" } });
   });
 
   test("focus on something that is not a text field runs the original call", async () => {
@@ -153,31 +198,60 @@ describe("agent-browser functions", () => {
     expect(ofType(sent, "Input.dispatchMouseEvent")).toHaveLength(0);
   });
 
-  const clear = `function() {
-                    this.select && this.select();
-                    this.value = '';
-                    this.dispatchEvent(new Event('input', { bubbles: true }));
-                }`;
-
-  test("fill clear on a Chrome on macOS becomes Meta+A with the selectAll command, and Backspace", async () => {
+  test("fill clear on a non-empty field on macOS becomes Meta+A with selectAll, and Backspace", async () => {
     const { run, sent } = setup(1, {}, true);
-    expect(await run("Runtime.callFunctionOn", { functionDeclaration: clear, objectId: "obj-9" })).toEqual({ result: { type: "undefined" } });
-    expect(sent.map((s) => `${s.params.type}:${s.params.key}`)).toEqual(["rawKeyDown:Meta", "rawKeyDown:a", "keyUp:a", "keyUp:Meta", "rawKeyDown:Backspace", "keyUp:Backspace"]);
-    expect(sent[0]!.params).toMatchObject({ code: "MetaLeft", windowsVirtualKeyCode: 91, location: 1, modifiers: MOD.Meta });
-    expect(sent[1]!.params).toMatchObject({ code: "KeyA", windowsVirtualKeyCode: 65, commands: ["selectAll"], modifiers: MOD.Meta });
-    expect(sent[1]!.params.text).toBeUndefined();
-    expect(sent[3]!.params.modifiers).toBe(0);
+    expect(await run("Runtime.callFunctionOn", { functionDeclaration: CLEAR_SOURCE, objectId: "obj-9" })).toEqual({ result: { type: "undefined" } });
+    const keys = ofType(sent, "Input.dispatchKeyEvent");
+    expect(keys.map((s) => `${s.params.type}:${s.params.key}`)).toEqual(["rawKeyDown:Meta", "rawKeyDown:a", "keyUp:a", "keyUp:Meta", "rawKeyDown:Backspace", "keyUp:Backspace"]);
+    expect(keys[0]!.params).toMatchObject({ code: "MetaLeft", windowsVirtualKeyCode: 91, location: 1, modifiers: MOD.Meta });
+    expect(keys[1]!.params).toMatchObject({ code: "KeyA", windowsVirtualKeyCode: 65, commands: ["selectAll"], modifiers: MOD.Meta });
+    expect(keys[1]!.params.text).toBeUndefined();
+    expect(keys[3]!.params.modifiers).toBe(0);
   });
 
-  test("fill clear on a Chrome elsewhere becomes Control+A without commands, and Backspace", async () => {
+  test("fill clear on a non-empty field elsewhere becomes Control+A without commands, and Backspace", async () => {
     const { run, sent } = setup(1, {}, false);
-    expect(await run("Runtime.callFunctionOn", { functionDeclaration: clear, objectId: "obj-9" })).toEqual({ result: { type: "undefined" } });
-    expect(sent.map((s) => `${s.params.type}:${s.params.key}`)).toEqual(["rawKeyDown:Control", "rawKeyDown:a", "keyUp:a", "keyUp:Control", "rawKeyDown:Backspace", "keyUp:Backspace"]);
-    expect(sent[0]!.params).toMatchObject({ code: "ControlLeft", windowsVirtualKeyCode: 17, location: 1, modifiers: MOD.Control });
-    expect(sent[1]!.params).toMatchObject({ code: "KeyA", windowsVirtualKeyCode: 65, modifiers: MOD.Control });
-    expect(sent[1]!.params.commands).toBeUndefined();
-    expect(sent[1]!.params.text).toBeUndefined();
-    expect(sent[3]!.params.modifiers).toBe(0);
+    expect(await run("Runtime.callFunctionOn", { functionDeclaration: CLEAR_SOURCE, objectId: "obj-9" })).toEqual({ result: { type: "undefined" } });
+    const keys = ofType(sent, "Input.dispatchKeyEvent");
+    expect(keys.map((s) => `${s.params.type}:${s.params.key}`)).toEqual(["rawKeyDown:Control", "rawKeyDown:a", "keyUp:a", "keyUp:Control", "rawKeyDown:Backspace", "keyUp:Backspace"]);
+    expect(keys[0]!.params).toMatchObject({ code: "ControlLeft", windowsVirtualKeyCode: 17, location: 1, modifiers: MOD.Control });
+    expect(keys[1]!.params).toMatchObject({ code: "KeyA", windowsVirtualKeyCode: 65, modifiers: MOD.Control });
+    expect(keys[1]!.params.commands).toBeUndefined();
+    expect(keys[1]!.params.text).toBeUndefined();
+    expect(keys[3]!.params.modifiers).toBe(0);
+  });
+
+  test("fill clear on an empty field skips Meta+A/Backspace, and typing waits 120-280 ms after focus click", async () => {
+    const { run, sent } = setup(1, {}, true);
+    await run("Runtime.callFunctionOn", focusForm);
+    const clickUp = ofType(sent, "Input.dispatchMouseEvent", "mouseReleased").at(-1)!;
+    expect(await run("Runtime.callFunctionOn", { functionDeclaration: CLEAR_SOURCE, objectId: "obj-10" })).toEqual({ result: { type: "undefined" } });
+    expect(ofType(sent, "Input.dispatchKeyEvent")).toHaveLength(0);
+    await run("Input.insertText", { text: "hi" });
+    const firstKey = ofType(sent, "Input.dispatchKeyEvent")[0]!;
+    expect(firstKey.params.key).toBe("h");
+    const gap = firstKey.at - clickUp.at;
+    expect(gap >= 120 && gap <= 280).toBe(true);
+  });
+
+  test("fill clear on a readonly field falls back to original clear_control so read_only refusal runs", async () => {
+    const { run, sent } = setup(1, {}, true);
+    await run("Runtime.callFunctionOn", { functionDeclaration: CLEAR_SOURCE, objectId: "obj-11" });
+    expect(ofType(sent, "Input.dispatchKeyEvent")).toHaveLength(0);
+    expect(sent.at(-1)).toMatchObject({ method: "Runtime.callFunctionOn", params: { objectId: "obj-11" } });
+  });
+
+  test("scrollIntoView scrolls off-screen elements with wheel steps, and falls back if wheel cannot reach them", async () => {
+    const { run, sent, page } = setup();
+    expect(await run("Runtime.callFunctionOn", { functionDeclaration: SCROLL_INTO_VIEW_SOURCE, objectId: "obj-12" })).toEqual({ result: { type: "undefined" } });
+    expect(ofType(sent, "Input.dispatchMouseEvent", "mouseWheel").length).toBeGreaterThan(3);
+    expect(page.scroll.y).toBeGreaterThan(1000);
+    expect(sent.some((s) => s.method === "Runtime.callFunctionOn")).toBe(false);
+
+    // Nested scroll container simulation: window cannot scroll further (contentHeight == height) while element is out of view.
+    const nested = setup(1, { contentHeight: 800 });
+    await nested.run("Runtime.callFunctionOn", { functionDeclaration: SCROLL_INTO_VIEW_SOURCE, objectId: "obj-12" });
+    expect(nested.sent.at(-1)).toMatchObject({ method: "Runtime.callFunctionOn", params: { objectId: "obj-12" } });
   });
 
   test("window scroll becomes a pointer move and wheel steps", async () => {

@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { aimPoint, centralArea, pickPoint, planPath, planWheel, quadRect } from "../src/motion.ts";
+import { HOVER_DWELL, aimPoint, centralArea, pickPoint, planPath, planWheel, quadRect } from "../src/motion.ts";
 import { seeded } from "./helpers.ts";
 
 describe("pointer path", () => {
-  test("integer steps every 8-16 ms ending exactly at the target, 100-700 ms long", () => {
+  test("integer steps every 8-16 ms ending exactly at the target, 100-750 ms long", () => {
     for (let seed = 1; seed <= 50; seed++) {
       const rand = seeded(seed);
       const from = { x: Math.round(rand() * 1000), y: Math.round(rand() * 700) }, to = { x: Math.round(rand() * 1000), y: Math.round(rand() * 700) };
@@ -12,7 +12,7 @@ describe("pointer path", () => {
       expect(last).toMatchObject(to);
       if (Math.hypot(to.x - from.x, to.y - from.y) < 2) continue;
       expect(last.at).toBeGreaterThanOrEqual(100);
-      expect(last.at).toBeLessThanOrEqual(700);
+      expect(last.at).toBeLessThanOrEqual(750);
       expect(path[0]!.at).toBeGreaterThanOrEqual(8);
       for (let i = 1; i < path.length; i++) {
         expect(Number.isInteger(path[i]!.x) && Number.isInteger(path[i]!.y)).toBe(true);
@@ -25,7 +25,32 @@ describe("pointer path", () => {
   test("longer moves take longer and stay near the straight line", () => {
     const duration = (d: number) => planPath({ x: 0, y: 0 }, { x: d, y: 0 }, seeded(3)).at(-1)!.at;
     expect(duration(800)).toBeGreaterThan(duration(60));
-    for (const p of planPath({ x: 0, y: 0 }, { x: 600, y: 0 }, seeded(4))) expect(Math.abs(p.y)).toBeLessThanOrEqual(55);
+    for (const p of planPath({ x: 0, y: 0 }, { x: 600, y: 0 }, seeded(4))) expect(Math.abs(p.y)).toBeLessThanOrEqual(65);
+  });
+
+  test("asymmetric Fitts profile peaks in the first half and occasionally overshoots on long moves", () => {
+    const peakFractions: number[] = [];
+    let overshoots = 0;
+    for (let seed = 1; seed <= 100; seed++) {
+      const path = planPath({ x: 0, y: 0 }, { x: 500, y: 0 }, seeded(seed));
+      if (path.some((p) => p.x > 500)) overshoots++;
+      const totalT = path.at(-1)!.at;
+      let maxV = 0, peakAt = 0;
+      for (let i = 1; i < path.length; i++) {
+        const dt = path[i]!.at - path[i - 1]!.at;
+        const v = Math.hypot(path[i]!.x - path[i - 1]!.x, path[i]!.y - path[i - 1]!.y) / dt;
+        if (v > maxV) {
+          maxV = v;
+          peakAt = (path[i]!.at + path[i - 1]!.at) / 2;
+        }
+      }
+      peakFractions.push(peakAt / totalT);
+    }
+    const meanPeak = peakFractions.reduce((a, b) => a + b, 0) / peakFractions.length;
+    expect(meanPeak).toBeLessThan(0.45);
+    expect(overshoots).toBeGreaterThan(5);
+    expect(overshoots).toBeLessThan(50);
+    expect(HOVER_DWELL).toEqual([45, 160]);
   });
 
   test("new randomness each time", () => {

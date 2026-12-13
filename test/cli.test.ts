@@ -44,9 +44,9 @@ async function cli(args: string[], extra?: Record<string, string>) {
 const bind = (session: string, targetId: string) => writeFileSync(join(dir, `${session}.target`), JSON.stringify({ targetId, url: "about:blank", pinned: true }));
 
 describe("serve settings", () => {
-  test("defaults: port 9333, Chrome on 127.0.0.1:9222, 9 chars/s", () => {
+  test("defaults: port 9333, Chrome on 127.0.0.1:9222, 6 chars/s", () => {
     expect(serveConfig([], {})).toEqual({ port: 9333, upstream: "127.0.0.1:9222", cps: TYPING_CPS });
-    expect([DEFAULT_PORT, DEFAULT_UPSTREAM, TYPING_CPS]).toEqual([9333, "127.0.0.1:9222", 9]);
+    expect([DEFAULT_PORT, DEFAULT_UPSTREAM, TYPING_CPS]).toEqual([9333, "127.0.0.1:9222", 6]);
   });
 
   test("environment variables, empty ones ignored", () => {
@@ -156,7 +156,7 @@ describe("command line", () => {
         if (done) break;
         out += decoder.decode(value);
       }
-      const listening = /listening on 127\.0\.0\.1:(\d+), upstream ([^,]+), typing 9 chars\/s/.exec(out);
+      const listening = new RegExp(`listening on 127\\.0\\.0\\.1:(\\d+), upstream ([^,]+), typing ${TYPING_CPS} chars/s`).exec(out);
       expect(listening?.[2]).toBe(upstream);
       const health = (await (await fetch(`http://127.0.0.1:${listening![1]}/__humanize/health`)).json()) as any;
       expect(health).toMatchObject({ ok: true, version: VERSION, upstream: true, connections: 0, agentBrowser: { error: "agent-browser not found at /nonexistent/agent-browser" } });

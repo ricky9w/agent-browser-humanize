@@ -27,8 +27,11 @@ describe("US layout", () => {
     expect(modifierBit("a")).toBe(0);
   });
 
-  test("key events: text only without Control/Meta", () => {
+  test("key events: text only without Control/Meta, unmodifiedText reflects unshifted key", () => {
     expect(keyEvent("down", usKey("a")!)).toMatchObject({ type: "keyDown", text: "a", unmodifiedText: "a", code: "KeyA" });
+    expect(keyEvent("down", usKey("A")!, MOD.Shift)).toMatchObject({ type: "keyDown", text: "A", unmodifiedText: "a", code: "KeyA", modifiers: MOD.Shift });
+    expect(keyEvent("down", usKey("@")!, MOD.Shift)).toMatchObject({ type: "keyDown", text: "@", unmodifiedText: "2", code: "Digit2", modifiers: MOD.Shift });
+    expect(keyEvent("down", usKey("?")!, MOD.Shift)).toMatchObject({ type: "keyDown", text: "?", unmodifiedText: "/", code: "Slash", modifiers: MOD.Shift });
     const selectAll = keyEvent("down", usKey("a")!, MOD.Meta, ["selectAll"]);
     expect(selectAll).toMatchObject({ type: "rawKeyDown", modifiers: MOD.Meta, commands: ["selectAll"] });
     expect(selectAll.text).toBeUndefined();
@@ -54,7 +57,7 @@ describe("typing plan", () => {
     const shift = events.find((e) => e.key === "Shift")!;
     expect(shift).toMatchObject({ code: "ShiftLeft", windowsVirtualKeyCode: 16, location: 1, modifiers: MOD.Shift, type: "rawKeyDown" });
     expect(events.filter((e) => ["A", "B", "@"].includes(e.key as string)).every((e) => e.modifiers === MOD.Shift)).toBe(true);
-    expect(events.find((e) => e.key === "@" && e.type === "keyDown")).toMatchObject({ code: "Digit2", windowsVirtualKeyCode: 50, text: "@" });
+    expect(events.find((e) => e.key === "@" && e.type === "keyDown")).toMatchObject({ code: "Digit2", windowsVirtualKeyCode: 50, text: "@", unmodifiedText: "2" });
   });
 
   test("line breaks and tabs are keys; text without a US key is inserted", () => {
@@ -65,7 +68,7 @@ describe("typing plan", () => {
     expect(steps.flatMap((s) => ("insertText" in s ? [s.insertText] : []))).toEqual(["é", "中文"]);
   });
 
-  test("timing: holds 40-90 ms, no early key-downs, speed around the target", () => {
+  test("timing: holds 45-115 ms, no early key-downs, speed around the target", () => {
     const speeds: number[] = [];
     let rollovers = 0;
     for (let seed = 1; seed <= 40; seed++) {
@@ -91,15 +94,28 @@ describe("typing plan", () => {
       speeds.push((downs.length - 1) / ((downs.at(-1)!.at - downs[0]!.at) / 1000));
     }
     const mean = speeds.reduce((a, b) => a + b, 0) / speeds.length;
-    expect(mean).toBeGreaterThanOrEqual(8);
-    expect(mean).toBeLessThanOrEqual(10);
-    expect(Math.abs(mean - TYPING_CPS)).toBeLessThan(0.8);
+    expect(mean).toBeGreaterThanOrEqual(5.2);
+    expect(mean).toBeLessThanOrEqual(6.8);
+    expect(Math.abs(mean - TYPING_CPS)).toBeLessThan(0.6);
     expect(rollovers).toBeGreaterThan(20);
+  });
+
+  test("symbols and letter/digit transitions take longer than plain lowercase letters", () => {
+    const avg = (text: string) => {
+      let total = 0;
+      for (let seed = 1; seed <= 30; seed++) {
+        const downs = keys(planTyping(text, seeded(seed))).filter((e) => e.type !== "keyUp" && e.key !== "Shift");
+        total += downs.at(-1)!.at - downs[0]!.at;
+      }
+      return total / 30;
+    };
+    expect(avg("a@b_c+d-e/f#g")).toBeGreaterThan(avg("abcdefghijklm") * 1.15);
+    expect(avg("a1b2c3d4e5f6g")).toBeGreaterThan(avg("abcdefghijklm") * 1.1);
   });
 
   test("speed follows the cps setting", () => {
     const span = (cps: number) => keys(planTyping(sentence, seeded(7), cps)).at(-1)!.at;
-    expect(span(5)).toBeGreaterThan(span(9) * 1.5);
+    expect(span(4)).toBeGreaterThan(span(8) * 1.5);
   });
 
   test("continues the rhythm after a previous character", () => {

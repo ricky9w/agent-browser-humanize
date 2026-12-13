@@ -36,7 +36,7 @@ export async function locateAgentBrowser(env: Env = process.env): Promise<string
 /** Which recognizers' signatures the binary (read as latin1) contains, compared like recognize.ts compares sources. */
 export function findRecognizers(binary: string): Record<RecognizerName, boolean> {
   const text = normalize(binary);
-  return Object.fromEntries(NAMES.map((name) => [name, text.includes(normalize(RECOGNIZERS[name].signature))])) as Record<RecognizerName, boolean>;
+  return Object.fromEntries(NAMES.map((name) => [name, RECOGNIZERS[name].signatures.every((sig) => text.includes(normalize(sig)))])) as Record<RecognizerName, boolean>;
 }
 
 async function version(path: string): Promise<string | null> {
