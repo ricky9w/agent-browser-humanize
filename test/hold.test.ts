@@ -24,6 +24,20 @@ describe("Holds", () => {
     expect(holds.release("A")).toBe(false);
     expect([stat("hold.set") - set, stat("hold.renewed") - renewed, stat("hold.expired") - expired, stat("hold.released") - released]).toEqual([2, 1, 1, 1]);
   });
+
+  test("onEnded fires on both release and expiry via prune/has", () => {
+    let now = 0;
+    const ended: string[] = [];
+    const holds = new Holds(() => now);
+    holds.onEnded((id) => ended.push(id));
+    holds.set("A", 1000);
+    holds.set("B", 2000);
+    holds.release("A");
+    expect(ended).toEqual(["A"]);
+    now = 2000;
+    holds.prune();
+    expect(ended).toEqual(["A", "B"]);
+  });
 });
 
 describe("isAction", () => {
@@ -70,6 +84,14 @@ describe("Pressed", () => {
     const pressed = new Pressed();
     pressed.note("Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1, button: "left" });
     pressed.note("Input.dispatchMouseEvent", { type: "mouseReleased", x: 1, y: 1, button: "left" });
+    expect(pressed.release()).toEqual([]);
+  });
+
+  test("releasing Meta clears non-modifier keys pressed under Meta (macOS keyup omission)", () => {
+    const pressed = new Pressed();
+    pressed.note("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91, location: 1, modifiers: 4 });
+    pressed.note("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 4 });
+    pressed.note("Input.dispatchKeyEvent", { type: "keyUp", key: "Meta", code: "MetaLeft", windowsVirtualKeyCode: 91, location: 1, modifiers: 0 });
     expect(pressed.release()).toEqual([]);
   });
 });

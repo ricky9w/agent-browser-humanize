@@ -16,6 +16,9 @@
 <p><button id="alert" type="button">Alert</button> <button id="confirm" type="button">Confirm</button></p>
 <p><label for="name">Name</label> <input id="name" type="text" autocomplete="off"></p>
 <p><label for="bio">Bio</label><br><textarea id="bio" rows="3" cols="40"></textarea></p>
+<p><label for="pw">Password</label> <input id="pw" type="password" autocomplete="off"></p>
+<p><label for="dis">Disabled</label> <input id="dis" type="text" disabled value="locked"></p>
+<div id="editor" contenteditable="true" style="border:1px solid #999;min-height:28px;width:300px;padding:4px"><br></div>
 <div id="box"><div>Scrollable box</div></div>
 <div id="filler">Long content</div>
 <div id="bottom">Bottom target</div>
@@ -28,6 +31,7 @@
   const types = ["pointermove", "pointerdown", "pointerup", "mousemove", "mousedown", "mouseup", "click", "dblclick", "wheel", "keydown", "keyup", "input"];
   for (const type of types) addEventListener(type, (e) => {
     if (R.events.length < 5000) R.events.push({ type, t: performance.now(), trusted: e.isTrusted, target: name(e.target), x: e.clientX, y: e.clientY,
+      screenX: e.screenX, screenY: e.screenY, movementX: e.movementX, movementY: e.movementY,
       pressure: e.pressure, detail: e.detail, deltaY: e.deltaY, key: e.key, code: e.code, keyCode: e.keyCode, location: e.location,
       shift: e.shiftKey, meta: e.metaKey, ctrl: e.ctrlKey, inputType: e.inputType, dataLength: e.data == null ? undefined : e.data.length });
   }, { capture: true, passive: true });
@@ -61,7 +65,7 @@
   document.getElementById("confirm").addEventListener("click", () => { R.dialogs.push(`confirm ${confirm("abh-confirm")}`); });
   const report = () => {
     const $ = (id) => document.getElementById(id);
-    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value }, btn: $("btn").getBoundingClientRect().toJSON(), bottom: $("bottom").getBoundingClientRect().toJSON(), innerHeight });
+    Object.assign(R, { scrollY, boxScroll: $("box").scrollTop, values: { name: $("name").value, bio: $("bio").value, pw: $("pw").value, editor: $("editor").textContent }, btn: $("btn").getBoundingClientRect().toJSON(), bottom: $("bottom").getBoundingClientRect().toJSON(), innerHeight });
     fetch("/report", { method: "POST", body: JSON.stringify(R) }).catch(() => {});
   };
   setInterval(report, 300);

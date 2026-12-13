@@ -456,8 +456,28 @@ async function clicks() {
   const [d1, d2] = mdowns.slice(-2);
   const gap = d2!.t - after(ev, ev.indexOf(d1!), (e) => e.type === "mouseup")!.t;
   check("dblclick is two clicks 80-140 ms apart", d1!.detail === 1 && d2!.detail === 2 && gap >= 78 && gap <= 145 && ev.some((e) => e.type === "dblclick"), `gap ${gap.toFixed(1)} ms`);
+  const mouseEvents = ev.filter((e) => e.type === "mousemove" || e.type === "mousedown" || e.type === "mouseup");
+  const dxOffsets = new Set(mouseEvents.map((e) => Math.round(e.screenX - e.x)));
+  const dyOffsets = new Set(mouseEvents.map((e) => Math.round(e.screenY - e.y)));
+  check("screenX/screenY have consistent window offset across mouse events", mouseEvents.every((e) => Number.isFinite(e.screenX) && Number.isFinite(e.screenY)) && dxOffsets.size <= 2 && dyOffsets.size <= 2, `dxOffsets [${[...dxOffsets].join(",")}], dyOffsets [${[...dyOffsets].join(",")}]`);
+  const moveSteps = ev.filter((e) => e.type === "mousemove");
+  const hasMovement = moveSteps.some((e) => e.movementX !== 0 || e.movementY !== 0);
+  check("mousemove carries non-zero movementX/movementY", hasMovement && moveSteps.every((e) => Number.isFinite(e.movementX) && Number.isFinite(e.movementY)));
   check("all input events trusted", ev.every((e) => e.trusted));
   check("button worked", (await ab("get", "text", "#out")).out.includes("pressed"));
+
+  // Drag humanization: mouse down -> jump move -> mouse up interpolates intermediate mousemove steps.
+  const beforeDrag = r.events.length;
+  await ab("mouse", "move", "120", "120");
+  await ab("mouse", "down", "left");
+  await ab("mouse", "move", "480", "120");
+  await ab("mouse", "up", "left");
+  const rDrag = await report(tag);
+  const dragEv: Ev[] = rDrag.events.slice(beforeDrag);
+  const dragDownIdx = dragEv.findIndex((e) => e.type === "mousedown");
+  const dragUpIdx = dragEv.findLastIndex((e) => e.type === "mouseup");
+  const dragMoves = dragDownIdx >= 0 && dragUpIdx > dragDownIdx ? dragEv.slice(dragDownIdx + 1, dragUpIdx).filter((e) => e.type === "mousemove") : [];
+  check("drag interpolates intermediate mousemove steps", dragMoves.length >= 4 && dragMoves.every((e) => e.trusted), `${dragMoves.length} drag moves`);
 }
 
 async function keyboard() {
@@ -497,10 +517,12 @@ async function keyboard() {
   check("fill on an empty field skips select-all and Backspace", !emptyCleared);
   const clear = part(1);
   const selectAll = clear.find((e) => e.type === "keydown" && e.key === "a" && e[mod.flag]);
+  const isMac = mod.key === "Meta";
+  const macMetaKeyUp = clear.some((e) => e.type === "keyup" && e.key === "a" && e.meta);
   check(
     `fill clears non-empty field with ${mod.key}+A and Backspace`,
-    !!selectAll && clear.some((e) => e.type === "keydown" && e.code === `${mod.key}Left`) && clear.some((e) => e.inputType === "deleteContentBackward" && e.trusted) && v2.includes("Pat O'Neil") && !v2.includes("Jamie"),
-    `value ${v2}`,
+    !!selectAll && clear.some((e) => e.type === "keydown" && e.code === `${mod.key}Left`) && clear.some((e) => e.inputType === "deleteContentBackward" && e.trusted) && (!isMac || !macMetaKeyUp) && v2.includes("Pat O'Neil") && !v2.includes("Jamie"),
+    `value ${v2}${isMac ? `, meta keyup(a)=${macMetaKeyUp}` : ""}`,
   );
 
   const bio = part(2);
@@ -510,9 +532,28 @@ async function keyboard() {
   const t4 = typing(part(3));
   const holds = stats(t4.holds);
   check(`120-char fill within agent-browser's 30 s`, f4.code === 0 && f4.ms < 30000 && t4.downs.length === sentence.length, `${(f4.ms / 1000).toFixed(1)} s, ${t4.downs.length} key-downs`);
-  check("typing speed ~6 chars/s", t4.cps >= 4.5 && t4.cps <= 7.8, `${t4.cps.toFixed(2)} chars/s (${name.length}-char fill: ${t1.cps.toFixed(2)})`);
+  check("typing speed ~4.5 chars/s (capped for 120-char fill)", t1.cps >= 2.8 && t1.cps <= 6.2 && t4.cps >= 4.0 && t4.cps <= 7.0, `120-char ${t4.cps.toFixed(2)} chars/s (${name.length}-char fill: ${t1.cps.toFixed(2)})`);
   check("key holds ~45-115 ms, some rollover", mostly(t4.holds, 40, 125) && t4.rollovers > 0, `ms ${holds.text}, ${t4.rollovers} rollovers`);
   check("values are right", r.values.name === sentence && r.values.bio === long);
+
+  // Disabled input must not overwrite #name; empty rich-text editor skips select-all/Backspace; password types slower.
+  const disRes = await ab("fill", "#dis", "should-not-land");
+  const rAfterDis = await report(tag);
+  check("disabled input fill fails without clobbering previous field", disRes.code !== 0 && rAfterDis.values.name === sentence, `exit ${disRes.code}`);
+
+  const beforeEd = rAfterDis.events.length;
+  await ab("fill", "#editor", "Rich text ok");
+  const rAfterEd = await report(tag);
+  const edEv: Ev[] = rAfterEd.events.slice(beforeEd);
+  const edCleared = edEv.some((e) => e.type === "keydown" && (e.key === "Backspace" || (e.key === "a" && e[mod.flag])));
+  check("empty rich-text editor (<br>) skips select-all and Backspace", !edCleared && rAfterEd.values.editor?.includes("Rich text ok"), `value ${JSON.stringify(rAfterEd.values.editor)}`);
+
+  const beforePw = rAfterEd.events.length;
+  const pwText = "Sup3r!Secret#Pass9";
+  await ab("fill", "#pw", pwText);
+  const rAfterPw = await report(tag);
+  const tPw = typing(rAfterPw.events.slice(beforePw));
+  check("password field types slower and lands exact value", rAfterPw.values.pw === pwText && tPw.downs.length === pwText.length && tPw.cps < 5.0, `${tPw.cps.toFixed(2)} chars/s`);
   console.log(`      fill times: ${[f1, f2, f3, f4].map((f) => `${(f.ms / 1000).toFixed(1)} s`).join(", ")}`);
 }
 
@@ -526,7 +567,8 @@ async function scrolling() {
   await ab("scroll", "down", "600");
   const r2 = await report(tag);
   const wheels = (r2.events as Ev[]).filter((e) => e.type === "wheel");
-  check("scroll → trusted wheel steps", wheels.length >= 3 && wheels.every((e) => e.trusted && Math.abs(e.deltaY) >= 79 && Math.abs(e.deltaY) <= 121), `${wheels.length} wheel events, deltaY ${wheels.map((e) => Math.round(e.deltaY)).join(",")}`);
+  const distinctDeltas = new Set(wheels.map((e) => Math.round(Math.abs(e.deltaY))));
+  check("scroll → trusted velocity-enveloped wheel steps", wheels.length >= 4 && wheels.every((e) => e.trusted && Math.abs(e.deltaY) >= 15 && Math.abs(e.deltaY) <= 180) && distinctDeltas.size >= 3, `${wheels.length} wheel events, deltaY ${wheels.map((e) => Math.round(e.deltaY)).join(",")}`);
   check("element scrolled as asked", Math.abs(r1.boxScroll - 200) <= 2, `box ${r1.boxScroll}`);
   check("window scrolled as asked", Math.abs(r2.scrollY - 600) <= 2, `scrollY ${r2.scrollY}; box ${r1.boxScroll} -> ${r2.boxScroll} (a panel under the pointer takes wheel steps, as for a person)`);
   const wheelsBefore = wheels.length;
@@ -600,6 +642,23 @@ async function tabSwitch() {
   }
 }
 
+async function holdHandoff() {
+  console.log("\n# hold focus retention and pointer handoff");
+  const tag = `hold-${Date.now()}`;
+  await ab("open", probeUrl(tag));
+  const tab = await pinnedTab();
+  const resPut = await fetch(`http://127.0.0.1:${port}/__humanize/hold/${tab}?ttl=15`, { method: "PUT" });
+  const h1 = await health();
+  const resDel = await fetch(`http://127.0.0.1:${port}/__humanize/hold/${tab}?x=320&y=240`, { method: "DELETE" });
+  const delBody = (await resDel.json()) as { ok: boolean; pointer?: { x: number; y: number } };
+  const before = (await report(tag)).events.length;
+  await ab("mouse", "move", "700", "240");
+  const r = await report(tag);
+  const moves = (r.events as Ev[]).slice(before).filter((e) => e.type === "mousemove");
+  const startDist = moves.length ? Math.hypot(moves[0]!.x - 320, moves[0]!.y - 240) : Infinity;
+  check("hold PUT retains focus and DELETE ?x=&y= hands pointer back", resPut.ok && h1.holds >= 1 && h1.focus.emulated >= 1 && delBody.ok && delBody.pointer?.x === 320 && delBody.pointer?.y === 240 && moves.length >= 3 && startDist < 90, `startDist=${startDist.toFixed(1)}, moves=${moves.length}`);
+}
+
 async function rebrowser() {
   console.log("\n# rebrowser bot detector");
   const leak = async () => {
@@ -661,6 +720,7 @@ try {
   await scrolling();
   await runtimeDomain();
   await tabSwitch();
+  await holdHandoff();
   if (opt.external) await rebrowser();
 } catch (error) {
   failures++;

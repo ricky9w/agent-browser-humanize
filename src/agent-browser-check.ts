@@ -85,6 +85,21 @@ export class AgentBrowserMonitor {
     return this.result;
   }
 
+  /** Recognizers missing from the inspected agent-browser binary, or empty when compatible or not inspected. */
+  missing(): RecognizerName[] {
+    const res = this.result;
+    if ("error" in res) return [];
+    return NAMES.filter((n) => !res.recognizers[n]);
+  }
+
+  /** Human-readable error message when the inspected agent-browser binary is missing recognizers. */
+  mismatchReason(): string | undefined {
+    const missing = this.missing();
+    if (!missing.length || "error" in this.result) return undefined;
+    const ver = this.result.version ?? "unknown";
+    return `agent-browser-humanize: incompatible agent-browser ${ver} (missing recognizers: ${missing.join(", ")}). Update agent-browser-humanize or pin agent-browser.`;
+  }
+
   private async run() {
     let path: string | undefined, key: string;
     try {

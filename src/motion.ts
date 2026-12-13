@@ -72,7 +72,7 @@ export function aimPoint(box: Rect, aim: Point, rand: Rand): Point | undefined {
  * and an occasional mild overshoot with a short corrective submovement on long moves. Integer points; the last
  * one is exactly `to`.
  */
-export function planPath(from: Point, to: Point, rand: Rand): PathStep[] {
+export function planPath(from: Point, to: Point, rand: Rand, { overshoot = true }: { overshoot?: boolean } = {}): PathStep[] {
   const dx = to.x - from.x, dy = to.y - from.y, distance = Math.hypot(dx, dy);
   if (distance < 2) return [{ ...to, at: 0 }];
   const ux = dx / distance, uy = dy / distance;
@@ -82,7 +82,7 @@ export function planPath(from: Point, to: Point, rand: Rand): PathStep[] {
 
   let mid: Point | undefined;
   let corr = 0;
-  if (distance >= OVERSHOOT_MIN_PX && rand() < OVERSHOOT_CHANCE) {
+  if (overshoot && distance >= OVERSHOOT_MIN_PX && rand() < OVERSHOOT_CHANCE) {
     const over = uniform(rand, 4, Math.min(14, distance * 0.04));
     const lat = uniform(rand, -3, 3);
     const candidate = { x: Math.round(to.x + ux * over + nx * lat), y: Math.round(to.y + uy * over + ny * lat) };
@@ -139,25 +139,38 @@ export function planPath(from: Point, to: Point, rand: Rand): PathStep[] {
   return steps;
 }
 
-/** Splits a wheel delta larger than 120 px into 80-120 px steps with 30-90 ms between them. */
+/**
+ * Splits a wheel delta larger than 120 px into a ramp-up, cruise, and inertial-decay sequence with shorter gaps
+ * near peak speed and longer gaps at the start and tail (20-120 ms).
+ */
 export function planWheel(dx: number, dy: number, rand: Rand): WheelStep[] {
   const total = Math.max(Math.abs(dx), Math.abs(dy));
   if (total <= 120) return [{ dx, dy, wait: 0 }];
-  // A step count whose average step is 80-120 px, then jitter that keeps each step in that range.
-  const fewest = Math.ceil(total / 120), most = Math.max(fewest, Math.floor(total / 80));
-  const n = fewest + Math.floor(rand() * (most - fewest + 1)), mean = total / n;
-  const spread = Math.max(0, Math.min(mean - 80, 120 - mean, 15)) / 2;
-  const jitter = Array.from({ length: n }, () => uniform(rand, -spread, spread));
-  const centre = jitter.reduce((a, b) => a + b, 0) / n;
+  const fewest = Math.max(total > 180 ? 3 : 2, Math.ceil(total / 120));
+  const most = Math.max(fewest, Math.floor(total / 65));
+  const n = fewest + Math.floor(rand() * (most - fewest + 1));
+  const envs: number[] = [];
+  const weights: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const u = n === 1 ? 0.5 : i / (n - 1);
+    const s = u ** 0.7;
+    const env = 0.35 + 0.65 * Math.sin(Math.PI * s);
+    envs.push(env);
+    weights.push(env * uniform(rand, 0.85, 1.15));
+  }
+  const weightSum = weights.reduce((a, b) => a + b, 0);
   const steps: WheelStep[] = [];
   let share = 0, sx = 0, sy = 0;
-  jitter.forEach((j, i) => {
-    share += (mean + j - centre) / total;
+  weights.forEach((w, i) => {
+    share += w / weightSum;
     const last = i === n - 1;
-    const x = last ? dx - sx : Math.round(dx * share) - sx, y = last ? dy - sy : Math.round(dy * share) - sy;
+    const x = last ? dx - sx : Math.round(dx * share) - sx;
+    const y = last ? dy - sy : Math.round(dy * share) - sy;
     sx += x;
     sy += y;
-    steps.push({ dx: x, dy: y, wait: i ? uniform(rand, 30, 90) : 0 });
+    const normEnv = (envs[i]! - 0.35) / 0.65;
+    const wait = i ? Math.min(120, Math.max(20, (25 + (1 - normEnv) * 65) * uniform(rand, 0.8, 1.25))) : 0;
+    steps.push({ dx: x, dy: y, wait });
   });
   return steps;
 }

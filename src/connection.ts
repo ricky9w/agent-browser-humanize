@@ -3,6 +3,7 @@
 // are never logged.
 import { Pressed, TAKEN_OVER, isAction } from "./hold.ts";
 import { InputState, type Cdp, type Humanizer } from "./humanize.ts";
+import type { Point } from "./motion.ts";
 import { count } from "./stats.ts";
 
 export interface Socket {
@@ -34,12 +35,16 @@ class Session {
   runtimeOn = false;
   /** A page session on which the client sent Page.enable. */
   pageEnabled = false;
+  /** A page session on which the client asked for Emulation.setFocusEmulationEnabled(true). */
+  focusEmulated = false;
   input = new InputState();
   /** What the proxy pressed on this session and has not released. */
   pressed = new Pressed();
   queue: Promise<unknown> = Promise.resolve();
   /** `type` is the target's type ("page", "iframe", "worker", ...) when known. */
-  constructor(readonly targetId?: string, readonly type?: string) {}
+  constructor(readonly targetId?: string, readonly type?: string, pointer?: Point) {
+    if (pointer) this.input.pointer = { ...pointer };
+  }
 
   /** Not known to be anything but a page. */
   get maybePage() {
@@ -82,9 +87,11 @@ export class Connection {
     private focus: Focus,
     private tabs: TabEvents = {},
     private held: (targetId: string) => boolean = () => false,
+    private initialPointer?: (targetId: string) => Point | undefined,
+    private mismatch?: (method: string, params: Record<string, any> | undefined) => string | undefined,
   ) {
     const page = /^\/devtools\/page\/([^/?]+)/.exec(path)?.[1];
-    this.sessions.set("", new Session(page, page ? "page" : "browser"));
+    this.sessions.set("", new Session(page, page ? "page" : "browser", page ? this.initialPointer?.(page) : undefined));
   }
 
   fromClient(text: string) {
@@ -111,6 +118,21 @@ export class Connection {
       return this.reconcile(key, session);
     }
     if (msg.method === "Page.enable") return this.enablePage(msg, text, key, session);
+    // Focus emulation is owned solely by the focus keeper; letting client sessions set it would cause Chrome to clear
+    // the page's focus flag whenever a client disconnects.
+    if (msg.method === "Emulation.setFocusEmulationEnabled") {
+      count("Emulation.setFocusEmulationEnabled.answered");
+      const targetId = session.maybePage ? session.targetId : undefined;
+      if (msg.params?.enabled === true && targetId && !this.closed) {
+        session.focusEmulated = true;
+        if (!this.focusTargets.has(targetId)) {
+          this.focusTargets.add(targetId);
+          void this.focus.retain(targetId).then(() => this.reply(msg, {}));
+          return;
+        }
+      }
+      return this.reply(msg, {});
+    }
     // Agent tabs never change what is on screen: they open in the background and are not brought to the front.
     if (msg.method === "Page.bringToFront") {
       count("Page.bringToFront.answered");
@@ -124,6 +146,11 @@ export class Connection {
     }
     if (msg.method === "Target.attachToTarget" && typeof msg.params?.targetId === "string") {
       this.attaching.set(msg.id, msg.params.targetId);
+    }
+    const mismatchErr = this.mismatch?.(msg.method, msg.params);
+    if (mismatchErr) {
+      count("agentBrowser.mismatch.refused");
+      return this.reply(msg, undefined, new CdpError({ code: -32000, message: mismatchErr }));
     }
     const job = this.humanizer.match(msg.method, msg.params);
     if (!job) return this.upstream.send(text);
@@ -177,13 +204,18 @@ export class Connection {
       const targetId = this.attaching.get(msg.id);
       this.attaching.delete(msg.id);
       const sessionId = msg.result?.sessionId;
-      if (targetId && typeof sessionId === "string" && !this.sessions.has(sessionId)) this.sessions.set(sessionId, new Session(targetId));
+      if (targetId && typeof sessionId === "string" && !this.sessions.has(sessionId)) {
+        this.sessions.set(sessionId, new Session(targetId, undefined, this.initialPointer?.(targetId)));
+      }
     } else if (msg.method === "Target.targetCreated") {
       this.opened(msg.params?.targetInfo);
     } else if (msg.method === "Target.attachedToTarget") {
       const { sessionId, targetInfo } = msg.params ?? {};
       this.opened(targetInfo);
-      if (typeof sessionId === "string") this.sessions.set(sessionId, new Session(targetInfo?.targetId, targetInfo?.type));
+      if (typeof sessionId === "string") {
+        const pointer = targetInfo?.type === "page" && typeof targetInfo?.targetId === "string" ? this.initialPointer?.(targetInfo.targetId) : undefined;
+        this.sessions.set(sessionId, new Session(targetInfo?.targetId, targetInfo?.type, pointer));
+      }
     } else if (msg.method === "Target.detachedFromTarget") {
       this.drop(msg.params?.sessionId);
     } else if (msg.method === "Target.targetDestroyed") {
@@ -211,6 +243,16 @@ export class Connection {
       if (s.targetId !== targetId) continue;
       for (const [method, params] of s.pressed.release()) this.command(key, method, params).catch(() => undefined);
       s.input = new InputState();
+    }
+  }
+
+  /** Seeds the pointer position of every session on `targetId` after a person hands the tab back. */
+  handedBack(targetId: string, point: Point) {
+    const p = { x: Math.round(point.x), y: Math.round(point.y) };
+    for (const s of this.sessions.values()) {
+      if (s.targetId !== targetId) continue;
+      s.input.pointer = { ...p };
+      s.input.client = s.input.chosen = undefined;
     }
   }
 
@@ -278,7 +320,7 @@ export class Connection {
     }
     if (!targetId) return;
     if (!this.hasTarget(targetId)) this.runtimeTargets.delete(targetId);
-    if (this.focusTargets.has(targetId) && !this.sessions.values().some((s) => s.pageEnabled && s.targetId === targetId)) {
+    if (this.focusTargets.has(targetId) && !this.sessions.values().some((s) => (s.pageEnabled || s.focusEmulated) && s.targetId === targetId)) {
       this.focusTargets.delete(targetId);
       this.focus.release(targetId);
     }

@@ -16,8 +16,22 @@ export const isAction = (method: string, params: Record<string, any> | undefined
 
 export class Holds {
   private until = new Map<string, number>();
+  private listeners: Array<(targetId: string) => void> = [];
 
   constructor(private now: () => number = () => performance.now()) {}
+
+  /** Registers a listener called whenever an active hold ends (explicitly released or expired). */
+  onEnded(listener: (targetId: string) => void): () => void {
+    this.listeners.push(listener);
+    return () => {
+      const i = this.listeners.indexOf(listener);
+      if (i >= 0) this.listeners.splice(i, 1);
+    };
+  }
+
+  private notifyEnded(targetId: string) {
+    for (const listener of [...this.listeners]) listener(targetId);
+  }
 
   /** Holds a tab for `ms`, or renews its hold; true when the hold is new. */
   set(targetId: string, ms: number): boolean {
@@ -32,6 +46,7 @@ export class Holds {
     if (!this.has(targetId)) return false;
     this.until.delete(targetId);
     count("hold.released");
+    this.notifyEnded(targetId);
     return true;
   }
 
@@ -42,12 +57,18 @@ export class Holds {
     if (until > this.now()) return true;
     this.until.delete(targetId);
     count("hold.expired");
+    this.notifyEnded(targetId);
     return false;
+  }
+
+  /** Drops any expired holds and notifies listeners. */
+  prune() {
+    for (const id of [...this.until.keys()]) this.has(id);
   }
 
   /** The number of tabs held. */
   get size(): number {
-    for (const id of [...this.until.keys()]) this.has(id);
+    this.prune();
     return this.until.size;
   }
 }
@@ -57,7 +78,7 @@ type Command = [method: string, params: Record<string, unknown>];
 /** The mouse buttons and keys the proxy pressed on a session and has not released yet, so a hold can release them. */
 export class Pressed {
   private buttons = new Set<string>();
-  private keys = new Map<string, Record<string, unknown>>();
+  private keys = new Map<string, { params: Record<string, unknown>; meta: boolean }>();
   private at = { x: 0, y: 0 };
 
   note(method: string, p: Record<string, any> = {}) {
@@ -69,15 +90,21 @@ export class Pressed {
       const id = String(p.code || p.key);
       if (p.type === "keyDown" || p.type === "rawKeyDown") {
         const { key, code, windowsVirtualKeyCode, location } = p;
-        this.keys.set(id, { key, code, windowsVirtualKeyCode, location });
-      } else if (p.type === "keyUp") this.keys.delete(id);
+        const meta = p.key !== "Meta" && Boolean(Number(p.modifiers ?? 0) & 4);
+        this.keys.set(id, { params: { key, code, windowsVirtualKeyCode, location }, meta });
+      } else if (p.type === "keyUp") {
+        this.keys.delete(id);
+        if (p.key === "Meta") {
+          for (const [k, entry] of this.keys) if (entry.meta) this.keys.delete(k);
+        }
+      }
     }
   }
 
   /** The events that release everything pressed, last pressed first; forgets it all. */
   release(): Command[] {
     const events: Command[] = [
-      ...[...this.keys.values()].reverse().map((k): Command => ["Input.dispatchKeyEvent", { type: "keyUp", ...k, modifiers: 0 }]),
+      ...[...this.keys.values()].reverse().map(({ params }): Command => ["Input.dispatchKeyEvent", { type: "keyUp", ...params, modifiers: 0 }]),
       ...[...this.buttons].map((button): Command => ["Input.dispatchMouseEvent", { type: "mouseReleased", ...this.at, button, buttons: 0, clickCount: 1 }]),
     ];
     this.keys.clear();
