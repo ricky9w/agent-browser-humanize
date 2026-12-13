@@ -28,6 +28,8 @@ export interface TabLeasesOptions {
   held?(targetId: string): boolean;
   /** Live non-default browser context ids; undefined when Chrome does not answer. */
   contexts?(): Promise<string[] | undefined>;
+  /** Live page target ids inside a specific browser context; undefined when Chrome does not answer. */
+  contextTargets?(contextId: string): Promise<string[] | undefined>;
   /** Creates a new isolated (ephemeral) browser context and returns its id. */
   createContext?(): Promise<string>;
   /** Disposes an isolated browser context (also closing all its tabs). */
@@ -233,21 +235,34 @@ export class TabLeases {
       const closed = named.length > 0 && named.every((binding) => !binding.pinned);
       if (!closed && (this.leases.get(owner) ?? 0) > now) continue;
       if (ctx && this.options.disposeContext) {
-        const disposed = await this.options.disposeContext(ctx).then(() => true, () => false);
-        if (disposed) {
-          this.contexts.delete(owner);
-          for (const tab of tabs) this.owners.delete(tab);
-          count("contexts.disposed");
-          if (tabs.length) count("tabs.closed", tabs.length);
-          this.options.log?.(
-            `disposed ephemeral context (${tabs.length} tab(s)): ${closed ? "their session ended with close" : "not used for the length of a lease"}`,
-          );
+        // Re-check lease and in-flight ensureContext so a concurrent reconnect is not torn down mid-creation.
+        if (this.creating.has(owner) || (!closed && (this.leases.get(owner) ?? 0) > this.now())) continue;
+        const ctxTabs = this.options.contextTargets ? await this.options.contextTargets(ctx) : tabs;
+        if (!ctxTabs) continue;
+        if (ctxTabs.some((tab) => this.options.held?.(tab))) {
+          this.leases.set(owner, this.now() + this.ttl);
+          continue;
         }
-        continue;
+        // Only dispose the context when every page inside it belongs to this owner; otherwise leave the context
+        // intact and fall through to close only this owner's own tabs.
+        if (ctxTabs.every((tab) => this.owners.get(tab) === owner)) {
+          const disposed = await this.options.disposeContext(ctx).then(() => true, () => false);
+          if (disposed) {
+            this.contexts.delete(owner);
+            for (const tab of ctxTabs) this.owners.delete(tab);
+            count("contexts.disposed");
+            if (ctxTabs.length) count("tabs.closed", ctxTabs.length);
+            this.options.log?.(
+              `disposed ephemeral context (${ctxTabs.length} tab(s)): ${closed ? "their session ended with close" : "not used for the length of a lease"}`,
+            );
+          }
+          // Fall through if this owner also owns tabs outside the disposed context so they are not orphaned.
+        }
       }
-      if (!tabs.length) continue;
-      const done = await Promise.all(tabs.map((tab) => this.options.close(tab).then(() => true, () => false)));
-      tabs.forEach((tab, i) => done[i] && this.owners.delete(tab));
+      const remaining = this.tabsOf(owner);
+      if (!remaining.length) continue;
+      const done = await Promise.all(remaining.map((tab) => this.options.close(tab).then(() => true, () => false)));
+      remaining.forEach((tab, i) => done[i] && this.owners.delete(tab));
       const n = done.filter(Boolean).length;
       count("tabs.closed", n);
       this.options.log?.(`closed ${n} tab(s): ${closed ? "their session ended with close" : "not used for the length of a lease"}`);

@@ -14,6 +14,7 @@ export interface ClearSiteResult {
   domains: string[];
   tabsClosed: number;
   originsCleared: number;
+  storageKeysCleared: number;
   cookiesDeleted: number;
 }
 
@@ -30,7 +31,26 @@ export interface ClearSiteOptions {
 }
 
 const MAX_DOMAINS = 64;
+const DEFAULT_TIMEOUT_MS = 15_000;
+const CLOSE_WAIT_MS = 2_000;
+const CLOSE_POLL_MS = 50;
 const DNS_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+/** Common multi-label public suffixes that must never be accepted as a single-site target. */
+const PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk",
+  "com.au", "net.au", "org.au",
+  "co.jp", "ne.jp", "or.jp",
+  "com.cn", "net.cn", "org.cn", "gov.cn",
+  "com.hk", "com.tw", "com.sg", "co.kr", "com.br", "co.in", "co.nz", "co.za",
+  "github.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+  "herokuapp.com", "appspot.com", "amazonaws.com", "cloudfront.net", "azurewebsites.net",
+]);
+
+function isValidSiteHost(host: string): boolean {
+  if (isIpOrLocalhost(host)) return true;
+  if (!host.includes(".")) return false;
+  return !PUBLIC_SUFFIXES.has(host);
+}
 
 /** Normalizes a bare domain (e.g. `x.com`, `.x.com`, `127.0.0.1:8080`) or explicit origin/URL (`https://x.com`). */
 export function normalizeSiteTarget(raw: string): { domain: string; explicitOrigin?: string } | undefined {
@@ -40,7 +60,7 @@ export function normalizeSiteTarget(raw: string): { domain: string; explicitOrig
     try {
       const url = new URL(s);
       const host = url.hostname.toLowerCase();
-      if (!host || (!DNS_HOST.test(host) && !host.startsWith("["))) return undefined;
+      if (!host || (!DNS_HOST.test(host) && !host.startsWith("[")) || !isValidSiteHost(host)) return undefined;
       return { domain: host, explicitOrigin: url.origin };
     } catch {
       return undefined;
@@ -51,7 +71,7 @@ export function normalizeSiteTarget(raw: string): { domain: string; explicitOrig
   try {
     const url = new URL(`http://${cleaned}`);
     const host = url.hostname.toLowerCase();
-    if (!host || (!DNS_HOST.test(host) && !host.startsWith("["))) return undefined;
+    if (!host || (!DNS_HOST.test(host) && !host.startsWith("[")) || !isValidSiteHost(host)) return undefined;
     if (url.port) return { domain: host, explicitOrigin: url.origin };
     return { domain: host };
   } catch {
@@ -103,7 +123,17 @@ export async function clearSite(upstream: string, req: ClearSiteRequest, options
       domains.push(parsed.domain);
     }
   }
-  const closeTabs = req.closeTabs ?? true;
+  const closeTabs = req.closeTabs ?? false;
+
+  const collectFrames = (tree: any, out: { id: string; securityOrigin?: string }[]) => {
+    if (!tree || typeof tree !== "object") return;
+    if (typeof tree.frame?.id === "string") {
+      out.push({ id: tree.frame.id, securityOrigin: typeof tree.frame.securityOrigin === "string" ? tree.frame.securityOrigin : undefined });
+    }
+    if (Array.isArray(tree.childFrames)) {
+      for (const child of tree.childFrames) collectFrames(child, out);
+    }
+  };
 
   try {
     return await withBrowserCdp(
@@ -114,12 +144,16 @@ export async function clearSite(upstream: string, req: ClearSiteRequest, options
           send("Target.getTargets"),
         ]);
         const defaultCtx = typeof ctxRes?.defaultBrowserContextId === "string" ? ctxRes.defaultBrowserContextId : undefined;
+        if (!defaultCtx) {
+          throw new ClearSiteError(500, "Chrome did not report defaultBrowserContextId");
+        }
         const targetInfos: TargetInfo[] = Array.isArray(targetsRes?.targetInfos) ? targetsRes.targetInfos : [];
         const defaultPages = targetInfos.filter(
-          (t) => t.type === "page" && (!defaultCtx || !t.browserContextId || t.browserContextId === defaultCtx),
+          (t) => t.type === "page" && (!t.browserContextId || t.browserContextId === defaultCtx),
         );
 
         const origins = new Set<string>();
+        const storageKeys = new Set<string>();
         const matchingTabs: TargetInfo[] = [];
         for (const t of defaultPages) {
           if (!t.url || !/^https?:\/\//i.test(t.url)) continue;
@@ -134,19 +168,56 @@ export async function clearSite(upstream: string, req: ClearSiteRequest, options
           }
         }
 
-        if (closeTabs && matchingTabs.some((t) => options.held?.(t.targetId))) {
+        // Refuse both closeTabs: true and closeTabs: false when a user is holding a matching tab.
+        if (matchingTabs.some((t) => options.held?.(t.targetId))) {
           throw new ClearSiteError(409, "a matching tab is held by a user");
         }
 
+        // Collect real frame origins and partitioned storage keys (e.g. embedded Arkose iframes) before closing tabs.
+        for (const t of matchingTabs) {
+          const attached = await send("Target.attachToTarget", { targetId: t.targetId, flatten: true }).catch(() => undefined);
+          const tabSession = attached?.sessionId;
+          if (typeof tabSession !== "string") continue;
+          try {
+            const treeRes = await send("Page.getFrameTree", undefined, tabSession).catch(() => undefined);
+            const frames: { id: string; securityOrigin?: string }[] = [];
+            collectFrames(treeRes?.frameTree, frames);
+            for (const f of frames) {
+              if (f.securityOrigin && /^https?:\/\//i.test(f.securityOrigin)) {
+                try {
+                  const u = new URL(f.securityOrigin);
+                  if (domains.some((d) => hostMatches(u.hostname, d))) origins.add(u.origin);
+                } catch {
+                  // Ignore unparseable securityOrigin.
+                }
+              }
+              const keyRes = await send("Storage.getStorageKeyForFrame", { frameId: f.id }, tabSession).catch(() => undefined);
+              if (typeof keyRes?.storageKey === "string" && keyRes.storageKey) storageKeys.add(keyRes.storageKey);
+            }
+          } finally {
+            await send("Target.detachFromTarget", { sessionId: tabSession }).catch(() => undefined);
+          }
+        }
+
         const closedIds = new Set<string>();
-        if (closeTabs) {
+        if (closeTabs && matchingTabs.length) {
           for (const t of matchingTabs) {
             await send("Target.closeTarget", { targetId: t.targetId });
             closedIds.add(t.targetId);
           }
+          // Wait for closed tabs to disappear so unload/pagehide handlers finish before clearing storage.
+          const deadline = Date.now() + CLOSE_WAIT_MS;
+          while (Date.now() < deadline) {
+            const nowTargets = await send("Target.getTargets").catch(() => undefined);
+            const liveIds = new Set<string>(
+              (Array.isArray(nowTargets?.targetInfos) ? nowTargets.targetInfos : []).map((t: TargetInfo) => t.targetId),
+            );
+            if ([...closedIds].every((id) => !liveIds.has(id))) break;
+            await Bun.sleep(CLOSE_POLL_MS);
+          }
         }
 
-        const cookieRes = await send("Storage.getCookies", defaultCtx ? { browserContextId: defaultCtx } : undefined);
+        const cookieRes = await send("Storage.getCookies", { browserContextId: defaultCtx });
         const allCookies: Cookie[] = Array.isArray(cookieRes?.cookies) ? cookieRes.cookies : [];
         const matchingCookies: Cookie[] = [];
         for (const c of allCookies) {
@@ -184,34 +255,51 @@ export async function clearSite(upstream: string, req: ClearSiteRequest, options
           }
         }
 
-        // Chrome requires a page target session for Storage.clearDataForOrigin and Network.deleteCookies.
-        let helperTargetId = defaultPages.find((t) => !closedIds.has(t.targetId))?.targetId;
-        let tempTargetId: string | undefined;
-        if (!helperTargetId) {
-          const created = await send("Target.createTarget", { url: "about:blank", background: true });
-          helperTargetId = created.targetId;
-          tempTargetId = helperTargetId;
-        }
-        const { sessionId } = await send("Target.attachToTarget", { targetId: helperTargetId, flatten: true });
-        try {
-          for (const origin of origins) {
-            await send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }, sessionId);
+        // Add pairwise partitioned storage keys (e.g. arkoselabs.com embedded under x.com) even when no tab was open.
+        for (const origin of origins) {
+          let originHost: string;
+          try {
+            originHost = new URL(origin).hostname.toLowerCase();
+          } catch {
+            continue;
           }
-          for (const c of matchingCookies) {
-            await send(
-              "Network.deleteCookies",
-              {
-                name: c.name,
-                domain: c.domain,
-                ...(c.path !== undefined ? { path: c.path } : {}),
-                ...(c.partitionKey ? { partitionKey: c.partitionKey } : {}),
-              },
-              sessionId,
-            );
+          for (const d of domains) {
+            if (originHost === d) continue;
+            storageKeys.add(`${origin}/^0https://${d}`);
+            if (origin.startsWith("http://")) storageKeys.add(`${origin}/^0http://${d}`);
+          }
+        }
+
+        // Always create a dedicated temporary about:blank helper target in the default profile so we never borrow
+        // a discarded or user-owned tab, and always close it in finally (even if attach throws).
+        const created = await send("Target.createTarget", { url: "about:blank", background: true });
+        const tempTargetId: string = created.targetId;
+        try {
+          const { sessionId } = await send("Target.attachToTarget", { targetId: tempTargetId, flatten: true });
+          try {
+            for (const origin of origins) {
+              await send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }, sessionId);
+            }
+            for (const storageKey of storageKeys) {
+              await send("Storage.clearDataForStorageKey", { storageKey, storageTypes: "all" }, sessionId).catch(() => undefined);
+            }
+            for (const c of matchingCookies) {
+              await send(
+                "Network.deleteCookies",
+                {
+                  name: c.name,
+                  domain: c.domain,
+                  ...(c.path !== undefined ? { path: c.path } : {}),
+                  ...(c.partitionKey ? { partitionKey: c.partitionKey } : {}),
+                },
+                sessionId,
+              );
+            }
+          } finally {
+            await send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
           }
         } finally {
-          await send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
-          if (tempTargetId) await send("Target.closeTarget", { targetId: tempTargetId }).catch(() => undefined);
+          await send("Target.closeTarget", { targetId: tempTargetId }).catch(() => undefined);
         }
 
         const tabsClosed = closedIds.size;
@@ -220,11 +308,11 @@ export async function clearSite(upstream: string, req: ClearSiteRequest, options
         if (tabsClosed) count("site.tabs.closed", tabsClosed);
         if (cookiesDeleted) count("site.cookies.deleted", cookiesDeleted);
         options.log?.(
-          `clear-site: ${domains.length} domain(s), ${tabsClosed} tab(s) closed, ${origins.size} origin(s), ${cookiesDeleted} cookie(s) deleted`,
+          `clear-site: ${domains.length} domain(s), ${tabsClosed} tab(s) closed, ${origins.size} origin(s), ${storageKeys.size} storage key(s), ${cookiesDeleted} cookie(s) deleted`,
         );
-        return { ok: true, domains, tabsClosed, originsCleared: origins.size, cookiesDeleted };
+        return { ok: true, domains, tabsClosed, originsCleared: origins.size, storageKeysCleared: storageKeys.size, cookiesDeleted };
       },
-      options.timeout,
+      options.timeout ?? DEFAULT_TIMEOUT_MS,
     );
   } catch (error) {
     if (error instanceof ClearSiteError) throw error;

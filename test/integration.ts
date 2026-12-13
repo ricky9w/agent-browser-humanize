@@ -721,8 +721,8 @@ async function clearSiteAndEphemeral() {
   const disposed = await until(async () => (await health()).contexts === 0, "ephemeral context to be disposed", 5_000).catch(() => false);
   check("ephemeral context is disposed on lease release", disposed === true);
 
-  // B8: clear-site wipes probe origin storage & cookie while preserving keep.test cookie.
-  const cleared = await run([process.execPath, join(root, "src/cli.ts"), "clear-site", origin], { AGENT_BROWSER_HUMANIZE_PORT: port });
+  // B8: clear-site --close-tabs wipes probe origin storage & cookie while preserving keep.test cookie.
+  const cleared = await run([process.execPath, join(root, "src/cli.ts"), "clear-site", "--close-tabs", origin], { AGENT_BROWSER_HUMANIZE_PORT: port });
   check("clear-site CLI succeeds and reports closed tab and deleted cookie", cleared.code === 0 && /Cleared 1 domain: [1-9]\d* tabs? closed/.test(cleared.out) && /[1-9]\d* cookies? deleted/.test(cleared.out), cleared.out);
 
   // Reopen probe in a fresh tab (previous tab was closed by clear-site) and verify storage & cookie are gone.

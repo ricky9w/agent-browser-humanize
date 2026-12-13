@@ -100,6 +100,7 @@ let clearSiteHandler: (req: ClearSiteRequest) => Promise<ClearSiteResult> = asyn
   domains: req.domains,
   tabsClosed: 0,
   originsCleared: req.domains.length * 2,
+  storageKeysCleared: 0,
   cookiesDeleted: 0,
 });
 const { server, connections, runtimeTabs } = startProxy({
@@ -1012,9 +1013,9 @@ describe("ephemeral browser contexts & clear-site API", () => {
     expect(disposedContexts.at(-1)).toBe(ctxId);
   });
 
-  test("invalid X-Humanize-Ephemeral header is rejected with 400", async () => {
-    const res = await fetch(`${base}/devtools/browser/abc`, { headers: { "x-humanize-ephemeral": "maybe" } });
-    expect(res.status).toBe(400);
+  test("invalid X-Humanize-Ephemeral header or missing X-Humanize-Owner is rejected with 400", async () => {
+    expect((await fetch(`${base}/devtools/browser/abc`, { headers: { "x-humanize-ephemeral": "maybe", "x-humanize-owner": "eph" } })).status).toBe(400);
+    expect((await fetch(`${base}/devtools/browser/abc`, { headers: { "x-humanize-ephemeral": "1" } })).status).toBe(400);
   });
 
   test("POST /__humanize/clear-site validates input and forwards status codes", async () => {
@@ -1024,10 +1025,10 @@ describe("ephemeral browser contexts & clear-site API", () => {
     expect((await postClear({})).status).toBe(400);
     expect((await postClear({ domains: ["x.com"], closeTabs: "yes" })).status).toBe(400);
 
-    clearSiteHandler = async () => ({ ok: true, domains: ["x.com"], tabsClosed: 1, originsCleared: 3, cookiesDeleted: 4 });
+    clearSiteHandler = async () => ({ ok: true, domains: ["x.com"], tabsClosed: 1, originsCleared: 3, storageKeysCleared: 2, cookiesDeleted: 4 });
     const ok = await postClear({ domains: ["x.com"] });
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ ok: true, domains: ["x.com"], tabsClosed: 1, originsCleared: 3, cookiesDeleted: 4 });
+    expect(await ok.json()).toEqual({ ok: true, domains: ["x.com"], tabsClosed: 1, originsCleared: 3, storageKeysCleared: 2, cookiesDeleted: 4 });
 
     clearSiteHandler = async () => {
       throw new ClearSiteError(409, "a matching tab is held by a user");

@@ -223,7 +223,7 @@ describe("command line", () => {
   test("clear-site calls the control API and formats counts", async () => {
     clearSiteCalls.length = 0;
     const env = { AGENT_BROWSER_HUMANIZE_PORT: String(server.port) };
-    expect(await cli(["clear-site", "example.com"], env)).toEqual({
+    expect(await cli(["clear-site", "--close-tabs", "example.com"], env)).toEqual({
       stdout: "Cleared 1 domain: 1 tab closed, 3 origins cleared, 2 cookies deleted",
       stderr: "",
       code: 0,
@@ -231,7 +231,7 @@ describe("command line", () => {
     expect(clearSiteCalls.at(-1)).toEqual({ domains: ["example.com"], closeTabs: true });
 
     clearSiteResult = { ok: true, domains: ["x.com", "twitter.com"], tabsClosed: 0, originsCleared: 6, cookiesDeleted: 1 };
-    expect(await cli(["clear-site", "--keep-tabs", "x.com", "twitter.com"], env)).toEqual({
+    expect(await cli(["clear-site", "x.com", "twitter.com"], env)).toEqual({
       stdout: "Cleared 2 domains: 0 tabs closed, 6 origins cleared, 1 cookie deleted",
       stderr: "",
       code: 0,
