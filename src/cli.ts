@@ -20,6 +20,7 @@ export const DEFAULT_PORT = 9333;
 export const DEFAULT_UPSTREAM = "127.0.0.1:9222";
 export const USAGE = `usage: agent-browser-humanize serve [--port <port>] [--upstream <host:port>]
        agent-browser-humanize runtime on|off [--namespace <name>] <session>
+       agent-browser-humanize clear-site [--keep-tabs] <domain-or-origin>...
        agent-browser-humanize --version`;
 
 /** Wrong arguments: exit 2 with the usage. */
@@ -158,10 +159,45 @@ async function runtime(args: string[], env: Env) {
   console.log(mode === "on" ? `Runtime on for ${label} in tab ${targetId}` : `Runtime off for ${label}: turned off in ${tabs} tab${tabs === 1 ? "" : "s"}`);
 }
 
+async function clearSiteCmd(args: string[], env: Env) {
+  let values: { "keep-tabs"?: boolean }, positionals: string[];
+  try {
+    ({ values, positionals } = parseArgs({ args, options: { "keep-tabs": { type: "boolean", default: false } }, allowPositionals: true }));
+  } catch (error) {
+    throw new UsageError((error as Error).message);
+  }
+  if (!positionals.length) throw new UsageError();
+  const config = await agentBrowserConfig(env);
+  const port = proxyPort(env, config);
+  const res = await fetch(`http://127.0.0.1:${port}/__humanize/clear-site`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ domains: positionals, closeTabs: !values["keep-tabs"] }),
+  }).catch(() => {
+    throw new Failure(`the proxy is not running on 127.0.0.1:${port}`);
+  });
+  const body = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    domains?: string[];
+    tabsClosed?: number;
+    originsCleared?: number;
+    cookiesDeleted?: number;
+  };
+  if (!res.ok) throw new Failure(body.error ?? `proxy answered ${res.status}`);
+  const n = body.domains?.length ?? positionals.length;
+  const tabsClosed = body.tabsClosed ?? 0;
+  const originsCleared = body.originsCleared ?? 0;
+  const cookiesDeleted = body.cookiesDeleted ?? 0;
+  console.log(
+    `Cleared ${n} domain${n === 1 ? "" : "s"}: ${tabsClosed} tab${tabsClosed === 1 ? "" : "s"} closed, ${originsCleared} origin${originsCleared === 1 ? "" : "s"} cleared, ${cookiesDeleted} cookie${cookiesDeleted === 1 ? "" : "s"} deleted`,
+  );
+}
+
 export async function main([command, ...args]: string[], env: Env) {
   try {
     if (command === "serve") serve(serveConfig(args, env));
     else if (command === "runtime") await runtime(args, env);
+    else if (command === "clear-site") await clearSiteCmd(args, env);
     else if (command === "--version") console.log(VERSION);
     else if (command === "-h" || command === "--help") console.log(USAGE);
     else throw new UsageError(command === undefined ? "" : `unknown command: ${command}`);

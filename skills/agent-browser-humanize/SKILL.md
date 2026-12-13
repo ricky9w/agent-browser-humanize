@@ -20,6 +20,8 @@ This assumes the setup from the project README: agent-browser's `cdp` points at 
 - `tab` lists every tab in the browser. Switch only to tabs your task opened.
 - You do not clean up. The proxy closes your tabs once you have not used them for an hour; tabs you are still using, and tabs a person is working in, stay. `close` closes them at once and is optional.
 - `tab_gone` means your tab is no longer there: it was closed after an hour without use or by `close`, or Chrome restarted. `open` fails the same way. Go on with `tab new <url>`; what you are signed in to is kept, what was typed into the page is not. Never take over another tab.
+- To reset a single site's corrupted session or risk tokens without touching other logins, run `agent-browser-humanize clear-site <domain>...` (include related challenge domains when needed, e.g. `clear-site x.com twitter.com arkoselabs.com`).
+- For a completely clean, isolated session (anonymous checks, A/B comparing against the resident profile, or high-risk first probes without polluting the profile), set `AGENT_BROWSER_CDP_HEADERS='{"X-Humanize-Ephemeral":"1"}'` (alongside `X-Humanize-Owner` if used). The proxy runs the session in an in-memory incognito-like `BrowserContext` and disposes it when the session ends.
 
 ## What pages can see
 

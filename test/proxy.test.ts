@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { AgentBrowserMonitor } from "../src/agent-browser-check.ts";
+import { ClearSiteError, type ClearSiteRequest, type ClearSiteResult } from "../src/clear-site.ts";
 import { FocusKeeper } from "../src/focus.ts";
 import { Holds, TAKEN_OVER } from "../src/hold.ts";
 import { Humanizer } from "../src/humanize.ts";
@@ -71,6 +72,9 @@ const keeper = new FocusKeeper(upstream, { rebuildDelay: 50, timeout: 2000 });
 /** agent-browser's bindings as the proxy reads them, and the tabs it closed. */
 const bindings: Binding[] = [];
 const tabsClosed: string[] = [];
+const liveContexts: string[] = [];
+const disposedContexts: string[] = [];
+let nextCtxId = 1;
 /** Holds expire on this clock. */
 let now = 0;
 const holds = new Holds(() => now);
@@ -78,20 +82,48 @@ const tabs = new TabLeases({
   bindings: async () => bindings,
   tabs: async () => targets,
   close: async (id) => void tabsClosed.push(id),
+  contexts: async () => liveContexts,
+  createContext: async () => {
+    const id = `CTX_${nextCtxId++}`;
+    liveContexts.push(id);
+    return id;
+  },
+  disposeContext: async (id) => {
+    disposedContexts.push(id);
+    const idx = liveContexts.indexOf(id);
+    if (idx !== -1) liveContexts.splice(idx, 1);
+  },
   held: (id) => holds.has(id),
 });
-const { server, connections, runtimeTabs } = startProxy({ port: 0, upstream, humanizer: new Humanizer(fakeClock()), agentBrowser, keeper, tabs, holds });
+let clearSiteHandler: (req: ClearSiteRequest) => Promise<ClearSiteResult> = async (req) => ({
+  ok: true,
+  domains: req.domains,
+  tabsClosed: 0,
+  originsCleared: req.domains.length * 2,
+  cookiesDeleted: 0,
+});
+const { server, connections, runtimeTabs } = startProxy({
+  port: 0,
+  upstream,
+  humanizer: new Humanizer(fakeClock()),
+  agentBrowser,
+  keeper,
+  tabs,
+  holds,
+  clearSite: (req) => clearSiteHandler(req),
+});
 const base = `http://127.0.0.1:${server.port}`;
 afterAll(() => {
   server.stop(true);
   chrome.stop(true);
 });
 
-async function connect(path = "/devtools/browser/abc", owner?: string) {
+async function connect(path = "/devtools/browser/abc", owner?: string, extraHeaders?: Record<string, string>) {
   const messages: any[] = [];
   const before = sockets.length;
+  const headers: Record<string, string> = { ...(owner ? { "x-humanize-owner": owner } : {}), ...extraHeaders };
   // Bun's WebSocket takes headers, as agent-browser sends them with `--cdp-headers`.
-  const ws = new WebSocket(`ws://127.0.0.1:${server.port}${path}`, (owner ? { headers: { "x-humanize-owner": owner } } : undefined) as any);
+  const ws = new WebSocket(`ws://127.0.0.1:${server.port}${path}`, (Object.keys(headers).length ? { headers } : undefined) as any);
   const synced = new Set<number>();
   ws.onmessage = (e) => {
     const msg = JSON.parse(String(e.data));
@@ -950,5 +982,61 @@ describe("version mismatch strict mode", () => {
       lenient.server.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("ephemeral browser contexts & clear-site API", () => {
+  test("X-Humanize-Ephemeral injects browserContextId and disposes on lease release", async () => {
+    const beforeDisposed = disposedContexts.length;
+    const { send, emit, messages, close } = await connect("/devtools/browser/abc", "eph-owner", { "x-humanize-ephemeral": "1" });
+    send({ id: 1, method: "Target.createTarget", params: { url: "about:blank" } });
+    await until(() => received.length === 1);
+    const ctxId = received[0].params.browserContextId;
+    expect(typeof ctxId).toBe("string");
+    expect(received[0].params.background).toBe(true);
+    emit({ id: 1, result: { targetId: "T1" } });
+    await until(() => messages.length === 1);
+    expect((await health()).contexts).toBeGreaterThanOrEqual(1);
+
+    // Explicit browserContextId from the client is preserved untouched.
+    send({ id: 2, method: "Target.createTarget", params: { url: "about:blank", browserContextId: "CLIENT_CTX" } });
+    await until(() => received.length === 2);
+    expect(received[1].params.browserContextId).toBe("CLIENT_CTX");
+    emit({ id: 2, result: { targetId: "T2" } });
+    await until(() => messages.length === 2);
+
+    await close();
+    const rel = await fetch(`${base}/__humanize/lease/eph-owner`, { method: "DELETE" });
+    expect(rel.status).toBe(200);
+    await until(() => disposedContexts.length > beforeDisposed);
+    expect(disposedContexts.at(-1)).toBe(ctxId);
+  });
+
+  test("invalid X-Humanize-Ephemeral header is rejected with 400", async () => {
+    const res = await fetch(`${base}/devtools/browser/abc`, { headers: { "x-humanize-ephemeral": "maybe" } });
+    expect(res.status).toBe(400);
+  });
+
+  test("POST /__humanize/clear-site validates input and forwards status codes", async () => {
+    const postClear = (body: unknown) =>
+      fetch(`${base}/__humanize/clear-site`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+    expect((await postClear({})).status).toBe(400);
+    expect((await postClear({ domains: ["x.com"], closeTabs: "yes" })).status).toBe(400);
+
+    clearSiteHandler = async () => ({ ok: true, domains: ["x.com"], tabsClosed: 1, originsCleared: 3, cookiesDeleted: 4 });
+    const ok = await postClear({ domains: ["x.com"] });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true, domains: ["x.com"], tabsClosed: 1, originsCleared: 3, cookiesDeleted: 4 });
+
+    clearSiteHandler = async () => {
+      throw new ClearSiteError(409, "a matching tab is held by a user");
+    };
+    expect((await postClear({ domains: ["x.com"] })).status).toBe(409);
+
+    clearSiteHandler = async () => {
+      throw new ClearSiteError(502, "Chrome is not reachable");
+    };
+    expect((await postClear({ domains: ["x.com"] })).status).toBe(502);
   });
 });

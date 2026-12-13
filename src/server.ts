@@ -1,6 +1,8 @@
 // HTTP and WebSocket front of the proxy: discovery endpoints, the control API, and one Connection per client socket.
 import { join } from "node:path";
 import type { AgentBrowserMonitor } from "./agent-browser-check.ts";
+import { withBrowserCdp } from "./cdp.ts";
+import { ClearSiteError, clearSite, type ClearSiteRequest, type ClearSiteResult } from "./clear-site.ts";
 import { Connection, type Socket } from "./connection.ts";
 import { FocusKeeper } from "./focus.ts";
 import { Holds, TARGET_ID } from "./hold.ts";
@@ -28,6 +30,8 @@ export interface ProxyOptions {
   holds?: Holds;
   /** When true, missing form recognizers in the inspected agent-browser binary fail fast on Input.insertText instead of warning only. */
   strict?: boolean;
+  /** Clears per-site storage and cookies in Chrome's default profile. */
+  clearSite?: (req: ClearSiteRequest) => Promise<ClearSiteResult>;
   log?: (line: string) => void;
 }
 
@@ -56,6 +60,8 @@ const HOLD_TTL = { default: 15, min: 1, max: 60 };
 
 /** The header a client names its owner in; a client without one is an owner of its own for as long as it is connected. */
 export const OWNER_HEADER = "x-humanize-owner";
+/** When truthy (`1` or `true`), the client's Target.createTarget calls open inside an isolated ephemeral BrowserContext. */
+export const EPHEMERAL_HEADER = "x-humanize-ephemeral";
 
 /** The tabs clients create in the Chrome at `upstream`, closed through Chrome's endpoint. */
 function chromeTabs(upstream: string, holds: Holds, log: (line: string) => void) {
@@ -71,6 +77,21 @@ function chromeTabs(upstream: string, holds: Holds, log: (line: string) => void)
       const res = await fetch(`http://${upstream}/json/close/${encodeURIComponent(id)}`, { method: "PUT", signal: timeout() });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     },
+    contexts: () =>
+      withBrowserCdp(upstream, async (send) => {
+        const res = await send("Target.getBrowserContexts");
+        return Array.isArray(res?.browserContextIds) ? (res.browserContextIds as string[]) : [];
+      }).catch(() => undefined),
+    createContext: () =>
+      withBrowserCdp(upstream, async (send) => {
+        const { browserContextId } = await send("Target.createBrowserContext", { disposeOnDetach: false });
+        if (typeof browserContextId !== "string") throw new Error("Chrome did not return a browserContextId");
+        return browserContextId;
+      }),
+    disposeContext: (browserContextId) =>
+      withBrowserCdp(upstream, async (send) => {
+        await send("Target.disposeBrowserContext", { browserContextId });
+      }),
     held: (id) => holds.has(id),
     log,
   });
@@ -109,6 +130,7 @@ export function startProxy({
   keeper = new FocusKeeper(upstream, { log }),
   holds = new Holds(),
   tabs = chromeTabs(upstream, holds, log),
+  clearSite: runClearSite = (req) => clearSite(upstream, req, { held: (id) => holds.has(id), log }),
 }: ProxyOptions) {
   const connections = new Set<Connection>();
   /** Tabs currently retained with the focus keeper solely because of an active hold. */
@@ -237,9 +259,23 @@ export function startProxy({
     return json({ ok: true, owner, tabs: tabs.renew(owner), expiresIn: LEASE_MS / 1000 });
   }
 
+  /** POST clears storage and cookies for one or more domains/origins in Chrome's default profile. */
+  async function handleClearSite(req: Request): Promise<Response> {
+    const body: { domains?: unknown; closeTabs?: unknown } = (await req.json().catch(() => undefined)) ?? {};
+    if (!Array.isArray(body.domains) || (body.closeTabs !== undefined && typeof body.closeTabs !== "boolean")) {
+      return json({ error: "expected {domains: string[], closeTabs?: boolean}" }, 400);
+    }
+    try {
+      return json(await runClearSite({ domains: body.domains as string[], closeTabs: body.closeTabs }));
+    } catch (error) {
+      if (error instanceof ClearSiteError) return json({ error: error.message }, error.status);
+      return json({ error: error instanceof Error ? error.message : "clear-site failed" }, 500);
+    }
+  }
+
   tabs.start();
   void tabs.check();
-  const server = Bun.serve<{ path: string; owner: string; conn?: Connection }>({
+  const server = Bun.serve<{ path: string; owner: string; ephemeral: boolean; conn?: Connection }>({
     hostname: "127.0.0.1",
     port,
     async fetch(req, server) {
@@ -252,8 +288,15 @@ export function startProxy({
       if (url.pathname.startsWith("/devtools/")) {
         const named = req.headers.get(OWNER_HEADER);
         if (named !== null && !SESSION_NAME.test(named)) return new Response(`invalid ${OWNER_HEADER}`, { status: 400 });
+        const ephRaw = req.headers.get(EPHEMERAL_HEADER);
+        let ephemeral = false;
+        if (ephRaw !== null) {
+          if (/^(?:1|true)$/i.test(ephRaw.trim())) ephemeral = true;
+          else if (/^(?:0|false)$/i.test(ephRaw.trim())) ephemeral = false;
+          else return new Response(`invalid ${EPHEMERAL_HEADER}`, { status: 400 });
+        }
         const owner = named ?? `connection-${crypto.randomUUID()}`;
-        return server.upgrade(req, { data: { path: url.pathname + url.search, owner } }) ? undefined : new Response("upgrade failed", { status: 400 });
+        return server.upgrade(req, { data: { path: url.pathname + url.search, owner, ephemeral } }) ? undefined : new Response("upgrade failed", { status: 400 });
       }
       if (url.pathname === "/json" || url.pathname.startsWith("/json/")) {
         const res = await fetch(`http://${upstream}${url.pathname}${url.search}`, { method: req.method }).catch(() => undefined);
@@ -264,9 +307,10 @@ export function startProxy({
       }
       if (url.pathname === "/__humanize/health") {
         const [targets, ab] = await Promise.all([upstreamTargets(), agentBrowser?.status()]);
-        return json({ ok: true, version: VERSION, upstream: targets !== undefined, connections: connections.size, focus: keeper.status(), holds: holds.size, tabs: tabs.size, agentBrowser: ab, stats: snapshot() });
+        return json({ ok: true, version: VERSION, upstream: targets !== undefined, connections: connections.size, focus: keeper.status(), holds: holds.size, tabs: tabs.size, contexts: tabs.contextSize, agentBrowser: ab, stats: snapshot() });
       }
       if (url.pathname === "/__humanize/runtime" && req.method === "POST") return setRuntime(req);
+      if (url.pathname === "/__humanize/clear-site" && req.method === "POST") return handleClearSite(req);
       const held = /^\/__humanize\/hold\/([^/]+)$/.exec(url.pathname)?.[1];
       if (held !== undefined && (req.method === "PUT" || req.method === "DELETE")) return hold(req, url, held);
       const leased = /^\/__humanize\/lease\/([^/]+)$/.exec(url.pathname)?.[1];
@@ -282,8 +326,13 @@ export function startProxy({
         const client: Socket = { send: (text) => void ws.send(text), close: () => ws.close() };
         let conn: Connection | undefined;
         const up = openUpstream(`ws://${upstream}${ws.data.path}`, (text) => conn?.fromUpstream(text), () => conn?.close());
-        const { owner } = ws.data;
-        const events = { created: (id: string) => tabs.add(id, owner), opened: (id: string, opener: string) => tabs.adopt(id, opener), used: (id: string) => tabs.used(id) };
+        const { owner, ephemeral } = ws.data;
+        const events = {
+          created: (id: string) => tabs.add(id, owner),
+          opened: (id: string, opener: string) => tabs.adopt(id, opener),
+          used: (id: string) => tabs.used(id),
+          ...(ephemeral ? { ephemeralContext: () => tabs.ensureContext(owner) } : {}),
+        };
         const initialPointer = (id: string) => {
           const entry = handedBackPointers.get(id);
           if (!entry) return undefined;
