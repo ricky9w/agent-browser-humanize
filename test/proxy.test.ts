@@ -399,6 +399,7 @@ describe("WebSocket", () => {
     await close();
     targets.push("T3", "T4", "T5");
     const lease = (method: string, owner: string) => fetch(`${base}/__humanize/lease/${owner}`, { method }).then((res) => res.json() as Promise<any>);
+    expect(await fetch(`${base}/__humanize/tabs`).then((res) => res.json())).toEqual({ tabs: { T3: "pa-one", T4: "pa-one" } });
     expect(await lease("PUT", "pa-one")).toEqual({ ok: true, owner: "pa-one", tabs: 2, expiresIn: 3600 });
     expect(await lease("PUT", "pa-other")).toMatchObject({ tabs: 0 });
     expect((await fetch(`${base}/__humanize/lease/a%20b`, { method: "PUT" })).status).toBe(400);
@@ -406,7 +407,9 @@ describe("WebSocket", () => {
     expect(tabsClosed).toEqual([]);
     expect(await lease("DELETE", "pa-one")).toMatchObject({ tabs: 2 });
     await until(() => tabsClosed.length === 2);
+    await tabs.check();
     expect(tabsClosed.sort()).toEqual(["T3", "T4"]);
+    expect(await fetch(`${base}/__humanize/tabs`).then((res) => res.json())).toEqual({ tabs: {} });
     targets.splice(-3);
     tabsClosed.length = 0;
   });

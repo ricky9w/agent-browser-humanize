@@ -87,6 +87,11 @@ export class TabLeases {
     return this.owners.size;
   }
 
+  /** Recorded tab-to-owner mapping; closed tabs stay until the next `check()`. */
+  snapshot(): Record<string, string> {
+    return Object.fromEntries(this.owners);
+  }
+
   get contextSize() {
     return this.contexts.size;
   }

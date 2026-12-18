@@ -319,6 +319,7 @@ export function startProxy({
         const [targets, ab] = await Promise.all([upstreamTargets(), agentBrowser?.status()]);
         return json({ ok: true, version: VERSION, upstream: targets !== undefined, connections: connections.size, focus: keeper.status(), holds: holds.size, tabs: tabs.size, contexts: tabs.contextSize, agentBrowser: ab, stats: snapshot() });
       }
+      if (url.pathname === "/__humanize/tabs" && req.method === "GET") return json({ tabs: tabs.snapshot() });
       if (url.pathname === "/__humanize/runtime" && req.method === "POST") return setRuntime(req);
       if (url.pathname === "/__humanize/clear-site" && req.method === "POST") return handleClearSite(req);
       const held = /^\/__humanize\/hold\/([^/]+)$/.exec(url.pathname)?.[1];
