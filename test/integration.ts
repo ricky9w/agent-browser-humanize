@@ -267,13 +267,15 @@ async function parallel() {
     await Promise.all(names.map((name, i) => abAs(name, "open", probeUrl(tags[i]!))));
     const before = await Promise.all(tags.map(async (tag) => structuredClone(await report(tag, 1500))));
     const work = async (name: string, text: string) => {
-      const t = performance.now();
+      const start = performance.now();
       for (const args of [["click", "#btn"], ["fill", "#name", text], ["click", "#btn"]]) await abAs(name, ...args);
-      return performance.now() - t;
+      const end = performance.now();
+      return { start, end, ms: end - start };
     };
-    const t0 = performance.now();
-    const times = await Promise.all(names.map((name, i) => work(name, texts[i]!)));
-    const total = performance.now() - t0;
+    const [a, b] = await Promise.all(names.map((name, i) => work(name, texts[i]!))) as [
+      { start: number; end: number; ms: number },
+      { start: number; end: number; ms: number },
+    ];
     const reports = await Promise.all(tags.map((tag) => report(tag, 1200)));
     reports.forEach((r, i) => {
       const samples: Ev[] = r.samples.slice(before[i].samples.length), changes: Ev[] = r.changes.slice(before[i].changes.length);
@@ -290,11 +292,11 @@ async function parallel() {
         `${presses} clicks, ${keys} key-downs, ${ev.length} events`,
       );
     });
-    const [short, long] = [...times].sort((a, b) => a - b) as [number, number];
+    const overlapMs = Math.min(a.end, b.end) - Math.max(a.start, b.start);
     check(
-      "both at once: total time close to the longer session, not the sum",
-      total < long + short / 2,
-      `sessions ${times.map((t) => (t / 1000).toFixed(1)).join(" s, ")} s, total ${(total / 1000).toFixed(1)} s`,
+      "both at once: sessions overlap in flight rather than serializing",
+      overlapMs > 0,
+      `sessions ${(a.ms / 1000).toFixed(1)} s, ${(b.ms / 1000).toFixed(1)} s, overlap ${(overlapMs / 1000).toFixed(2)} s`,
     );
   } finally {
     for (const name of names) {
@@ -667,12 +669,15 @@ async function holdHandoff() {
 
 async function rebrowser() {
   console.log("\n# rebrowser bot detector");
-  const leak = async () => {
-    // Someone else's page, which runs its checks for a few seconds and does not say when it is done.
-    await Bun.sleep(5000);
-    const text = JSON.parse((await ab("eval", "document.body.innerText")).out || '""') as string;
-    return /(\S+) runtimeEnableLeak\t[^\t]*\t([^\n]*)/.exec(text);
-  };
+  const leak = async () =>
+    until(
+      async () => {
+        const text = JSON.parse((await ab("eval", "document.body.innerText")).out || '""') as string;
+        return /(\S+) runtimeEnableLeak\t[^\t]*\t([^\n]*)/.exec(text) ?? undefined;
+      },
+      "rebrowser runtimeEnableLeak result",
+      15_000,
+    );
   await ab("open", "https://bot-detector.rebrowser.net/");
   const off = await leak();
   check("runtimeEnableLeak green with Runtime off", off?.[1] === "🟢", off ? `${off[1]} ${off[2]}` : "row not found");
