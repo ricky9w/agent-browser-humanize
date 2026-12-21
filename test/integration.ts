@@ -267,19 +267,16 @@ async function parallel() {
     await Promise.all(names.map((name, i) => abAs(name, "open", probeUrl(tags[i]!))));
     const before = await Promise.all(tags.map(async (tag) => structuredClone(await report(tag, 1500))));
     const work = async (name: string, text: string) => {
-      const start = performance.now();
+      const t = performance.now();
       for (const args of [["click", "#btn"], ["fill", "#name", text], ["click", "#btn"]]) await abAs(name, ...args);
-      const end = performance.now();
-      return { start, end, ms: end - start };
+      return performance.now() - t;
     };
-    const [a, b] = await Promise.all(names.map((name, i) => work(name, texts[i]!))) as [
-      { start: number; end: number; ms: number },
-      { start: number; end: number; ms: number },
-    ];
+    const times = await Promise.all(names.map((name, i) => work(name, texts[i]!)));
     const reports = await Promise.all(tags.map((tag) => report(tag, 1200)));
+    const sessionEvents = reports.map((r, i) => r.events.slice(before[i].events.length) as Ev[]);
     reports.forEach((r, i) => {
       const samples: Ev[] = r.samples.slice(before[i].samples.length), changes: Ev[] = r.changes.slice(before[i].changes.length);
-      const ev: Ev[] = r.events.slice(before[i].events.length);
+      const ev = sessionEvents[i]!;
       check(
         `session ${i + 1}: visible and focused throughout`,
         samples.length > 0 && samples.every((x) => x.visible && x.focused) && !changes.some((c) => c.type === "hidden" || c.type === "blur"),
@@ -292,11 +289,18 @@ async function parallel() {
         `${presses} clicks, ${keys} key-downs, ${ev.length} events`,
       );
     });
-    const overlapMs = Math.min(a.end, b.end) - Math.max(a.start, b.start);
+    // Neither session waits for the other's fill action: on a shared wall clock (performance.timeOrigin + timeStamp),
+    // each session's input events interleave strictly inside the other session's fill keystroke span.
+    const [aEv, bEv] = sessionEvents as [Ev[], Ev[]];
+    const [aKeys, bKeys] = [typing(aEv).downs, typing(bEv).downs];
+    const aFirstKey = aKeys[0]?.at ?? NaN, aLastKey = aKeys.at(-1)?.at ?? NaN;
+    const bFirstKey = bKeys[0]?.at ?? NaN, bLastKey = bKeys.at(-1)?.at ?? NaN;
+    const bInA = bEv.filter((e) => e.at > aFirstKey && e.at < aLastKey).length;
+    const aInB = aEv.filter((e) => e.at > bFirstKey && e.at < bLastKey).length;
     check(
-      "both at once: sessions overlap in flight rather than serializing",
-      overlapMs > 0,
-      `sessions ${(a.ms / 1000).toFixed(1)} s, ${(b.ms / 1000).toFixed(1)} s, overlap ${(overlapMs / 1000).toFixed(2)} s`,
+      "both at once: sessions interleave input events inside each other's fill action",
+      aKeys.length > 0 && bKeys.length > 0 && bInA > 0 && aInB > 0,
+      `sessions ${times.map((t) => (t / 1000).toFixed(1)).join(" s, ")} s, B events during A fill=${bInA}, A events during B fill=${aInB}`,
     );
   } finally {
     for (const name of names) {
@@ -669,11 +673,17 @@ async function holdHandoff() {
 
 async function rebrowser() {
   console.log("\n# rebrowser bot detector");
+  // The detector adds the row immediately as 🟢 "No leak detected" and probes every 100 ms, incrementing
+  // window.runtimeEnableLeakVars.rounds until a leak turns the row 🔴 and stops the loop. Wait for 🔴 or
+  // enough completed rounds before reading the row.
   const leak = async () =>
     until(
       async () => {
-        const text = JSON.parse((await ab("eval", "document.body.innerText")).out || '""') as string;
-        return /(\S+) runtimeEnableLeak\t[^\t]*\t([^\n]*)/.exec(text) ?? undefined;
+        const state = JSON.parse(
+          (await ab("eval", "({ text: document.body.innerText, rounds: window.runtimeEnableLeakVars?.rounds ?? 0 })")).out || "{}",
+        ) as { text?: string; rounds?: number };
+        const row = /(\S+) runtimeEnableLeak\t[^\t]*\t([^\n]*)/.exec(state.text ?? "");
+        return row && (row[1] === "🔴" || (state.rounds ?? 0) >= 10) ? row : undefined;
       },
       "rebrowser runtimeEnableLeak result",
       15_000,
