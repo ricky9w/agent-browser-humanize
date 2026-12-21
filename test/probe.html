@@ -61,7 +61,7 @@
   const name = (t) => (t && t.id ? `${t.tagName.toLowerCase()}#${t.id}` : t && t.nodeName);
   const types = ["pointermove", "pointerdown", "pointerup", "mousemove", "mousedown", "mouseup", "click", "dblclick", "wheel", "keydown", "keyup", "input"];
   for (const type of types) addEventListener(type, (e) => {
-    if (R.events.length < 5000) R.events.push({ type, t: performance.now(), trusted: e.isTrusted, target: name(e.target), x: e.clientX, y: e.clientY,
+    if (R.events.length < 5000) R.events.push({ type, t: performance.now(), at: performance.timeOrigin + e.timeStamp, trusted: e.isTrusted, target: name(e.target), x: e.clientX, y: e.clientY,
       screenX: e.screenX, screenY: e.screenY, movementX: e.movementX, movementY: e.movementY,
       coalesced: type === "pointermove" && typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents().length : undefined,
       pressure: e.pressure, detail: e.detail, deltaY: e.deltaY, key: e.key, code: e.code, keyCode: e.keyCode, location: e.location,
