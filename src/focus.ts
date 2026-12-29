@@ -191,7 +191,11 @@ export class FocusKeeper {
     if (this.browser !== browser) return;
     this.browser = undefined;
     let lost = 0;
-    for (const t of this.targets.values()) if (t.sessionId) (t.sessionId = undefined), lost++;
+    for (const t of this.targets.values()) {
+      if (!t.sessionId) continue;
+      t.sessionId = undefined;
+      lost++;
+    }
     if (lost) count("focus.keeper.ended", lost);
     this.log(`focus keeper disconnected, ${lost} tab(s) no longer emulated`);
     setTimeout(() => {

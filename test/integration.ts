@@ -901,7 +901,7 @@ async function oopif() {
     );
   } finally {
     ws?.close();
-    childSrv.stop(true);
+    await childSrv.stop(true);
   }
 }
 
@@ -915,7 +915,7 @@ const cleanup = () =>
       console.log(`\nproxy health: ${JSON.stringify(await health().catch(() => undefined))}`);
     }
     proxy?.kill();
-    probe.stop(true);
+    await probe.stop(true);
     if (chrome) {
       chrome.kill();
       if (!(await Promise.race([chrome.exited.then(() => true), Bun.sleep(10_000).then(() => false)]))) chrome.kill("SIGKILL");

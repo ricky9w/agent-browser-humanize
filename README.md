@@ -371,7 +371,7 @@ agent-browser can also get its CDP URL from a `browser.provider` plugin. In 0.41
 
 ```sh
 bun install       # dev dependencies: TypeScript and Bun's types
-bun run check     # tsc
+bun run check     # tsc and bun lint
 bun test          # unit tests
 ```
 

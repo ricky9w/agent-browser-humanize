@@ -1,0 +1,6 @@
+[lint.rules]
+# A promise nobody waits for hides its error, and an assertion on one can no longer fail its test.
+"@typescript-eslint/no-floating-promises" = "error"
+"@typescript-eslint/no-misused-promises" = ["error", { checksVoidReturn = false }]
+"@typescript-eslint/no-explicit-any" = "off"
+"no-control-regex" = "off"
