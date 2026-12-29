@@ -114,9 +114,9 @@ const { server, connections, runtimeTabs } = startProxy({
   clearSite: (req) => clearSiteHandler(req),
 });
 const base = `http://127.0.0.1:${server.port}`;
-afterAll(() => {
-  server.stop(true);
-  chrome.stop(true);
+afterAll(async () => {
+  await server.stop(true);
+  await chrome.stop(true);
 });
 
 async function connect(path = "/devtools/browser/abc", owner?: string, extraHeaders?: Record<string, string>) {
@@ -982,8 +982,8 @@ describe("version mismatch strict mode", () => {
       expect(received[0].method).toBe("Input.insertText");
       l.close();
     } finally {
-      strict.server.stop(true);
-      lenient.server.stop(true);
+      await strict.server.stop(true);
+      await lenient.server.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
   });

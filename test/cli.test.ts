@@ -30,9 +30,9 @@ const { server } = startProxy({
     return clearSiteResult;
   },
 });
-afterAll(() => {
-  server.stop(true);
-  chrome.stop(true);
+afterAll(async () => {
+  await server.stop(true);
+  await chrome.stop(true);
   rmSync(dir, { recursive: true, force: true });
 });
 

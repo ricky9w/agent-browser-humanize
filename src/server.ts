@@ -335,6 +335,8 @@ export function startProxy({
       perMessageDeflate: false,
       open(ws) {
         const client: Socket = { send: (text) => void ws.send(text), close: () => ws.close() };
+        // The upstream may answer or close before the connection below exists.
+        // eslint-disable-next-line prefer-const
         let conn: Connection | undefined;
         const up = openUpstream(`ws://${upstream}${ws.data.path}`, (text) => conn?.fromUpstream(text), () => conn?.close());
         const { owner, ephemeral } = ws.data;
