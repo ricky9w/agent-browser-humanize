@@ -44,12 +44,12 @@
     "check": "tsc --noEmit",
     "test": "bun test"
   },
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "engines": {
     "bun": ">=1.4.4"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.4",
+    "@types/bun": "^1.5.0",
     "typescript": "^7.0.2"
   }
 }
